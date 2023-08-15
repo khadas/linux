@@ -1429,7 +1429,14 @@ static bool l2cap_check_enc_key_size(struct hci_conn *hcon,
 	/* On FIPS security level, key size must be 16 bytes */
 	if (chan->sec_level == BT_SECURITY_FIPS)
 		min_key_size = 16;
-
+#if IS_ENABLED(CONFIG_AMLOGIC_LINUX_BT)
+	if (test_bit(HCI_CONN_ENCRYPT, &hcon->flags) &&
+		hcon->state == BT_CONNECTED &&
+		!hcon->enc_key_size) {    // SRS-XB12
+		BT_INFO("aml ignore check enc_key_size:%u", hcon->enc_key_size);
+		return true;
+	}
+#endif
 	return (!test_bit(HCI_CONN_ENCRYPT, &hcon->flags) ||
 		hcon->enc_key_size >= min_key_size);
 }
