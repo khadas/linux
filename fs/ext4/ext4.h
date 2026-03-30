@@ -3880,4 +3880,9 @@ extern int ext4_block_write_begin(handle_t *handle, struct folio *folio,
 #define EFSBADCRC	EBADMSG		/* Bad CRC detected */
 #define EFSCORRUPTED	EUCLEAN		/* Filesystem is corrupted */
 
+#ifdef CONFIG_AMLOGIC_PIN_LOCKED_FILE
+/* the macro must large than enum mapping_flags in include/linux/pagemap.h */
+#define AS_LOCK_MAPPING	10
+#endif
+
 #endif	/* _EXT4_H */

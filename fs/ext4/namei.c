@@ -3291,8 +3291,14 @@ int __ext4_unlink(struct inode *dir, const struct qstr *d_name,
 				   d_name->len, d_name->name);
 	else
 		drop_nlink(inode);
-	if (!inode->i_nlink)
+	if (!inode->i_nlink) {
+#ifdef CONFIG_AMLOGIC_PIN_LOCKED_FILE
+		/* The file is to be removed, dec ref by mlock */
+		if (test_and_clear_bit(AS_LOCK_MAPPING, &inode->i_mapping->flags))
+			atomic_dec(&inode->i_count);
+#endif
 		ext4_orphan_add(handle, inode);
+	}
 	inode_set_ctime_current(inode);
 	retval = ext4_mark_inode_dirty(handle, inode);
 	if (dentry && !retval)
