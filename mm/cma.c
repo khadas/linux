@@ -143,8 +143,10 @@ static void __init cma_activate_area(struct cma *cma)
 	zone = page_zone(pfn_to_page(base_pfn));
 	for (pfn = base_pfn + 1; pfn < base_pfn + cma->count; pfn++) {
 		WARN_ON_ONCE(!pfn_valid(pfn));
+#ifndef CONFIG_AMLOGIC_CROSS_ZONE
 		if (page_zone(pfn_to_page(pfn)) != zone)
 			goto not_in_zone;
+#endif
 	}
 
 	if (cma->gcma) {
@@ -167,8 +169,10 @@ static void __init cma_activate_area(struct cma *cma)
 
 	return;
 
+#ifndef CONFIG_AMLOGIC_CROSS_ZONE
 not_in_zone:
 	bitmap_free(cma->bitmap);
+#endif
 out_error:
 	/* Expose all pages to the buddy, they are useless for CMA. */
 	if (!cma->reserve_pages_on_error) {
@@ -470,6 +474,10 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
 	int dummy;
 	unsigned long tick = 0;
 	unsigned long long in_tick, timeout;
+#ifdef CONFIG_AMLOGIC_CROSS_ZONE
+	unsigned long pfn_limit;
+	int ret_low, ret_high;
+#endif
 
 	in_tick = sched_clock();
 #endif
@@ -581,7 +589,29 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
 			ret = 0;
 		} else {
 		#ifdef CONFIG_AMLOGIC_CMA
+			#ifdef CONFIG_AMLOGIC_CROSS_ZONE
+			if (!PageHighMem(pfn_to_page(pfn)) &&
+					PageHighMem(pfn_to_page(pfn + count - 1))) {
+				pfn_limit = zone_end_pfn(page_zone(pfn_to_page(pfn)));
+				ret_low = aml_cma_alloc_range(pfn, pfn_limit, MIGRATE_CMA, gfp);
+				if (ret_low) {
+					ret = ret_low;
+				} else {
+					ret_high = aml_cma_alloc_range(pfn_limit, pfn + count,
+							MIGRATE_CMA, gfp);
+					if (ret_high) {
+						aml_cma_free(pfn, pfn_limit - pfn, 0);
+						ret = ret_high;
+					} else {
+						ret = 0;
+					}
+				}
+			} else {
+				ret = aml_cma_alloc_range(pfn, pfn + count, MIGRATE_CMA, gfp);
+			}
+			#else
 			ret = aml_cma_alloc_range(pfn, pfn + count, MIGRATE_CMA, gfp);
+			#endif
 		#else
 			ret = alloc_contig_range(pfn, pfn + count, MIGRATE_CMA, gfp);
 		#endif

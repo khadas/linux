@@ -669,6 +669,18 @@ static void dma_cache_maint_page(struct page *page, unsigned long offset,
 				}
 			}
 		} else {
+#ifdef CONFIG_AMLOGIC_CROSS_ZONE
+			/*
+			 * if the len cross the lowmem/highmem zones
+			 * system will crash when do flush cache.
+			 */
+			if (len + offset > PAGE_SIZE) {
+				unsigned long last_pfn = pfn + (offset + len - 1) / PAGE_SIZE;
+
+				if (pfn_valid(last_pfn) && PageHighMem(pfn_to_page(last_pfn)))
+					len = PAGE_SIZE - offset;
+			}
+#endif
 			vaddr = page_address(page) + offset;
 			op(vaddr, len, dir);
 		}
