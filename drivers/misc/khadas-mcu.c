@@ -107,10 +107,10 @@ struct mcu_data {
 
 struct mcu_data *g_mcu_data;
 
-//extern void realtek_enable_wol(int enable, bool suspend);
+extern void realtek_enable_wol(int enable, bool suspend);
 void mcu_enable_wol(int enable, bool suspend)
 {
-//	realtek_enable_wol(enable, suspend);
+	realtek_enable_wol(enable, suspend);
 }
 static int i2c_master_reg8_send(const struct i2c_client *client,
 		const char reg, const char *buf, int count)
@@ -880,9 +880,8 @@ static int mcu_probe(struct i2c_client *client)
 		goto exit;
 
 	g_mcu_data->wol_enable = (int)reg[0] & 0x01;
-	//printk("hlm wol_enable=%d\n", g_mcu_data->wol_enable);
-/*	if (g_mcu_data->wol_enable)
-                mcu_enable_wol(g_mcu_data->wol_enable, false);*/
+	if (g_mcu_data->wol_enable)
+		mcu_enable_wol(g_mcu_data->wol_enable, false);
 
 	if (is_mcu_usb_pcie_switch_supported()) {
 		ret = mcu_i2c_read_regs(client, MCU_USB_PCIE_SWITCH_REG, reg, 1);

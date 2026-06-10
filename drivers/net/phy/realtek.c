@@ -8,6 +8,7 @@
  * Copyright (c) 2004 Freescale Semiconductor, Inc.
  */
 #include <linux/bitops.h>
+#include <linux/etherdevice.h>
 #include <linux/of.h>
 #include <linux/phy.h>
 #include <linux/module.h>
@@ -54,6 +55,19 @@
 #define RTL8211E_RX_DELAY			BIT(11)
 
 #define RTL8211F_CLKOUT_EN			BIT(0)
+
+#define RTL8211F_WOL_PAGE			0xd8a
+#define RTL8211F_WOL_CTRL			0x10
+#define RTL8211F_WOL_CTRL_MAGIC		BIT(12)
+#define RTL8211F_WOL_STATUS			0x11
+#define RTL8211F_WOL_STATUS_RESET		BIT(15)
+#define RTL8211F_WOL_STATUS_MAGIC_MASK		0x9fff
+#define RTL8211F_WOL_PAD			0x13
+#define RTL8211F_WOL_PAD_ISOLATION		BIT(15)
+#define RTL8211F_WOL_MAC_PAGE			0xd8c
+#define RTL8211F_PIN_PAGE			0xd40
+#define RTL8211F_PIN_CTRL			0x16
+#define RTL8211F_PIN_CTRL_INTB_HIGH		BIT(5)
 
 #define RTL8201F_ISR				0x1e
 #define RTL8201F_ISR_ANERR			BIT(15)
@@ -104,11 +118,16 @@ MODULE_DESCRIPTION("Realtek PHY driver");
 MODULE_AUTHOR("Johnson Leung");
 MODULE_LICENSE("GPL");
 
+static struct phy_device *rtl8211f_wol_phydev;
+static int rtl8211f_wol_enable;
+
 struct rtl821x_priv {
 	u16 phycr1;
 	u16 phycr2;
 	bool has_phycr2;
 	struct clk *clk;
+	u8 wol_mac_addr[ETH_ALEN];
+	bool wol_mac_valid;
 };
 
 static int rtl821x_read_page(struct phy_device *phydev)
@@ -369,6 +388,223 @@ static int rtl8211c_config_init(struct phy_device *phydev)
 			    CTL1000_ENABLE_MASTER | CTL1000_AS_MASTER);
 }
 
+static int __init rtl8211f_init_wol_state(char *str)
+{
+	int ret;
+
+	ret = kstrtoint(str, 0, &rtl8211f_wol_enable);
+	if (ret)
+		pr_warn("%s: invalid wol_enable=%s\n", __func__, str);
+	else
+		pr_info("%s: wol_enable=%d\n", __func__, rtl8211f_wol_enable);
+
+	return 0;
+}
+__setup("wol_enable=", rtl8211f_init_wol_state);
+
+static bool rtl8211f_wol_is_enabled(void)
+{
+	return !!rtl8211f_wol_enable;
+}
+
+static bool rtl8211f_wol_update_mac(struct phy_device *phydev)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+	struct net_device *ndev = phydev->attached_dev;
+
+	if (!ndev || !is_valid_ether_addr(ndev->dev_addr))
+		return priv->wol_mac_valid;
+
+	ether_addr_copy(priv->wol_mac_addr, ndev->dev_addr);
+	priv->wol_mac_valid = true;
+
+	return true;
+}
+
+static int rtl8211f_wol_write_mac(struct phy_device *phydev)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+	const u8 *mac_addr;
+	int oldpage;
+	int ret;
+
+	if (!rtl8211f_wol_update_mac(phydev))
+		return -ENODEV;
+
+	mac_addr = priv->wol_mac_addr;
+	phydev_info(phydev, "WOL MAC %pM\n", mac_addr);
+
+	oldpage = phy_select_page(phydev, RTL8211F_WOL_MAC_PAGE);
+	if (oldpage < 0)
+		return oldpage;
+
+	ret = __phy_write(phydev, 0x10, mac_addr[0] | (mac_addr[1] << 8));
+	if (ret < 0)
+		goto out;
+
+	ret = __phy_write(phydev, 0x11, mac_addr[2] | (mac_addr[3] << 8));
+	if (ret < 0)
+		goto out;
+
+	ret = __phy_write(phydev, 0x12, mac_addr[4] | (mac_addr[5] << 8));
+
+out:
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+static int rtl8211f_wol_set_intb_high(struct phy_device *phydev, bool enable)
+{
+	return phy_modify_paged(phydev, RTL8211F_PIN_PAGE, RTL8211F_PIN_CTRL,
+				RTL8211F_PIN_CTRL_INTB_HIGH,
+				enable ? RTL8211F_PIN_CTRL_INTB_HIGH : 0);
+}
+
+static int rtl8211f_wol_config(struct phy_device *phydev, bool enable,
+			       bool is_shutdown)
+{
+	int oldpage;
+	int ret;
+	int ctrl;
+	int status;
+	int pad;
+
+	if (enable) {
+		ret = rtl8211f_wol_write_mac(phydev);
+		if (ret == -ENODEV)
+			phydev_warn(phydev, "no MAC address for WOL\n");
+		else if (ret)
+			return ret;
+
+		if (is_shutdown) {
+			ret = phy_write_paged(phydev, 0, MII_BMCR, 0);
+			if (ret)
+				return ret;
+		}
+
+		oldpage = phy_select_page(phydev, RTL8211F_WOL_PAGE);
+		if (oldpage < 0)
+			return oldpage;
+
+		ret = __phy_write(phydev, RTL8211F_WOL_CTRL,
+				  RTL8211F_WOL_CTRL_MAGIC);
+		if (ret < 0)
+			goto out;
+
+		ret = __phy_write(phydev, RTL8211F_WOL_STATUS,
+				  RTL8211F_WOL_STATUS_MAGIC_MASK);
+		if (ret < 0)
+			goto out;
+
+		ret = __phy_modify(phydev, RTL8211F_WOL_PAD, 0,
+				   RTL8211F_WOL_PAD_ISOLATION);
+		if (ret < 0)
+			goto out;
+
+		ctrl = __phy_read(phydev, RTL8211F_WOL_CTRL);
+		status = __phy_read(phydev, RTL8211F_WOL_STATUS);
+		pad = __phy_read(phydev, RTL8211F_WOL_PAD);
+		phydev_info(phydev, "WOL regs ctrl=0x%x status=0x%x pad=0x%x\n",
+			    ctrl, status, pad);
+
+		ret = phy_restore_page(phydev, oldpage, ret);
+		if (ret)
+			return ret;
+
+		return rtl8211f_wol_set_intb_high(phydev, true);
+	}
+
+	oldpage = phy_select_page(phydev, RTL8211F_WOL_PAGE);
+	if (oldpage < 0)
+		return oldpage;
+
+	ret = __phy_write(phydev, RTL8211F_WOL_CTRL, 0);
+	if (ret < 0)
+		goto out;
+
+	ret = __phy_modify(phydev, RTL8211F_WOL_STATUS,
+			   RTL8211F_WOL_STATUS_RESET, 0);
+	if (ret < 0)
+		goto out;
+
+	ret = __phy_modify(phydev, RTL8211F_WOL_PAD,
+			   RTL8211F_WOL_PAD_ISOLATION, 0);
+
+out:
+	ret = phy_restore_page(phydev, oldpage, ret);
+	if (ret)
+		return ret;
+
+	return rtl8211f_wol_set_intb_high(phydev, false);
+}
+
+void realtek_setup_wol(int enable, bool is_shutdown)
+{
+	int ret;
+
+	if (!rtl8211f_wol_is_enabled() || !rtl8211f_wol_phydev)
+		return;
+
+	mutex_lock(&rtl8211f_wol_phydev->lock);
+	ret = rtl8211f_wol_config(rtl8211f_wol_phydev, enable == 1 ||
+				  enable == 3, is_shutdown);
+	mutex_unlock(&rtl8211f_wol_phydev->lock);
+
+	if (ret)
+		phydev_warn(rtl8211f_wol_phydev,
+			    "failed to configure WOL: %pe\n", ERR_PTR(ret));
+}
+EXPORT_SYMBOL(realtek_setup_wol);
+
+void realtek_enable_wol(int enable, bool suspend)
+{
+	rtl8211f_wol_enable = enable & 0x1;
+}
+EXPORT_SYMBOL(realtek_enable_wol);
+
+bool realtek_wol_enabled(void)
+{
+	return rtl8211f_wol_is_enabled();
+}
+EXPORT_SYMBOL(realtek_wol_enabled);
+
+static void rtl8211f_get_wol(struct phy_device *phydev,
+			     struct ethtool_wolinfo *wol)
+{
+	int val;
+
+	wol->supported = WAKE_MAGIC;
+	wol->wolopts = 0;
+
+	if (rtl8211f_wol_is_enabled()) {
+		wol->wolopts = WAKE_MAGIC;
+		return;
+	}
+
+	val = phy_read_paged(phydev, RTL8211F_WOL_PAGE, RTL8211F_WOL_CTRL);
+	if (val < 0)
+		return;
+
+	if (val & RTL8211F_WOL_CTRL_MAGIC)
+		wol->wolopts = WAKE_MAGIC;
+}
+
+static int rtl8211f_set_wol(struct phy_device *phydev,
+			    struct ethtool_wolinfo *wol)
+{
+	int ret;
+
+	if (wol->wolopts & ~WAKE_MAGIC)
+		return -EOPNOTSUPP;
+
+	ret = rtl8211f_wol_config(phydev, wol->wolopts & WAKE_MAGIC, false);
+	if (ret)
+		return ret;
+
+	rtl8211f_wol_enable = !!(wol->wolopts & WAKE_MAGIC);
+
+	return 0;
+}
+
 static int rtl8211f_config_init(struct phy_device *phydev)
 {
 	struct rtl821x_priv *priv = phydev->priv;
@@ -389,6 +625,9 @@ static int rtl8211f_config_init(struct phy_device *phydev)
 			ERR_PTR(ret));
 		return ret;
 	}
+
+	rtl8211f_wol_phydev = phydev;
+	rtl8211f_wol_update_mac(phydev);
 
 	switch (phydev->interface) {
 	case PHY_INTERFACE_MODE_RGMII:
@@ -465,6 +704,8 @@ static int rtl821x_suspend(struct phy_device *phydev)
 	struct rtl821x_priv *priv = phydev->priv;
 	int ret = 0;
 
+	rtl8211f_wol_update_mac(phydev);
+
 	if (!phydev->wol_enabled) {
 		ret = genphy_suspend(phydev);
 
@@ -472,6 +713,8 @@ static int rtl821x_suspend(struct phy_device *phydev)
 			return ret;
 
 		clk_disable_unprepare(priv->clk);
+	} else if (rtl8211f_wol_is_enabled()) {
+		ret = rtl8211f_wol_config(phydev, true, false);
 	}
 
 	return ret;
@@ -1349,6 +1592,8 @@ static struct phy_driver realtek_drvs[] = {
 		.handle_interrupt = rtl8211f_handle_interrupt,
 		.suspend	= rtl821x_suspend,
 		.resume		= rtl821x_resume,
+		.get_wol	= rtl8211f_get_wol,
+		.set_wol	= rtl8211f_set_wol,
 		.read_page	= rtl821x_read_page,
 		.write_page	= rtl821x_write_page,
 		.flags		= PHY_ALWAYS_CALL_SUSPEND,
@@ -1365,6 +1610,8 @@ static struct phy_driver realtek_drvs[] = {
 		.handle_interrupt = rtl8211f_handle_interrupt,
 		.suspend	= rtl821x_suspend,
 		.resume		= rtl821x_resume,
+		.get_wol	= rtl8211f_get_wol,
+		.set_wol	= rtl8211f_set_wol,
 		.read_page	= rtl821x_read_page,
 		.write_page	= rtl821x_write_page,
 		.flags		= PHY_ALWAYS_CALL_SUSPEND,
