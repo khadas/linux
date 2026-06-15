@@ -944,6 +944,7 @@ static int edt_ft5x06_ts_identify(struct i2c_client *client,
 		case 0x50:   /* EDT EP0500M09 */
 		case 0x57:   /* EDT EP0570M09 */
 		case 0x70:   /* EDT EP0700M09 */
+		case 0x79:   /* EDT EP0790M09 */
 			tsdata->version = EDT_M09;
 			snprintf(model_name, EDT_NAME_LEN, "EP0%i%i0M09",
 				 rdbuf[0] >> 4, rdbuf[0] & 0x0F);
@@ -1519,6 +1520,7 @@ static const struct of_device_id edt_ft5x06_of_match[] = {
 	{ .compatible = "edt,edt-ft5506", .data = &edt_ft5506_data },
 	{ .compatible = "evervision,ev-ft5726", .data = &edt_ft5506_data },
 	{ .compatible = "focaltech,ft5426", .data = &edt_ft5506_data },
+	{ .compatible = "focaltech,ft5436", .data = &edt_ft5506_data },
 	{ .compatible = "focaltech,ft5452", .data = &edt_ft5452_data },
 	/* Note focaltech vendor prefix for compatibility with ft6236.c */
 	{ .compatible = "focaltech,ft6236", .data = &edt_ft6236_data },
