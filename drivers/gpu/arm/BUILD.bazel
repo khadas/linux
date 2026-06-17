@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
+#
+# (C) COPYRIGHT 2023-2025 ARM Limited. All rights reserved.
+#
+# This program is free software and is provided to you under the terms of the
+# GNU General Public License version 2 as published by the Free Software
+# Foundation, and any use by you of this program is subject to the terms
+# of such GNU license.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, you can access it online at
+# http://www.gnu.org/licenses/gpl-2.0.html.
+#
+#
+
+load(
+    "@kleaf//build/kernel/kleaf:kernel.bzl",
+    "ddk_headers",
+    "kernel_module_group",
+)
+
+package(
+    default_visibility = [
+        "//:__subpackages__",
+        "@kleaf//common:__pkg__",
+    ],
+)
+
+ddk_headers(
+    name = "mali_arbitration_shared_config_defaults",
+    includes = ["midgard"]
+)
+
+filegroup(
+    name = "gpu_kconfig",
+    srcs = [
+        "//driver_modules/gpu/avalon/r54p1/kernel/drivers/gpu/arm/midgard:midgard_kconfig",
+    ]
+)
+
+kernel_module_group(
+    name = "gpu",
+    srcs = ["//driver_modules/gpu/avalon/r54p1/kernel/drivers/gpu/arm/midgard:mali_kbase"] +
+           select({
+               "//driver_modules/gpu/avalon/r54p1/kernel/config:mali_debug_kutf": ["//driver_modules/gpu/avalon/r54p1/kernel/drivers/gpu/arm/midgard/tests:mali_kutf_tests"],
+               "//conditions:default": [],
+           }),
+)

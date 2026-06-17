@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
+#
+# (C) COPYRIGHT 2023-2025 ARM Limited. All rights reserved.
+#
+# This program is free software and is provided to you under the terms of the
+# GNU General Public License version 2 as published by the Free Software
+# Foundation, and any use by you of this program is subject to the terms
+# of such GNU license.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, you can access it online at
+# http://www.gnu.org/licenses/gpl-2.0.html.
+#
+#
+
+load(
+    "@kleaf//build/kernel/kleaf:kernel.bzl",
+    "ddk_headers",
+    "ddk_module",
+    "kernel_module_group",
+)
+load("//driver_modules/gpu/avalon/r54p1/kernel/config:cflags.bzl", "CFLAGS_MODULE")
+
+package(
+    default_visibility = [
+        "//:__subpackages__",
+        "@kleaf//common:__pkg__",
+    ],
+)
+
+ddk_headers(
+    name = "mali_kernel_headers",
+    hdrs = [
+        "//driver_modules/gpu/avalon/r54p1/kernel:kernel_headers",
+        "@kleaf//common:all_headers",
+    ],
+    defconfigs = ["//driver_modules/gpu/avalon/r54p1/kernel/config/fragment:base_defconfig"],
+    kconfigs = [":base_kconfig"],
+)
+
+filegroup(
+    name = "base_kconfig",
+    srcs = ["Kconfig"],
+)
+
+kernel_module_group(
+    name = "base",
+    srcs = [
+               ":memory_group_manager",
+               ":protected_memory_allocator",
+           ] +
+           select({
+               "//driver_modules/gpu/avalon/r54p1/kernel/config:dma_shared_buffer": [
+                   ":dma-buf-test-exporter",
+               ],
+               "//conditions:default": [],
+           }),
+)
+load("//common_drivers:amlogic_utils.bzl", "kernel_select")
+ddk_module(
+    name = "dma-buf-test-exporter",
+    srcs = glob(["dma_buf_test_exporter/*.c"]),
+    out = "dma-buf-test-exporter.ko",
+    hdrs = [":mali_kernel_headers"],
+    copts = CFLAGS_MODULE,
+    kernel_build = kernel_select(),
+)
+
+ddk_module(
+    name = "memory_group_manager",
+    srcs = glob(["memory_group_manager/*.c"]),
+    out = "memory_group_manager.ko",
+    hdrs = [":mali_kernel_headers"],
+    copts = CFLAGS_MODULE,
+    kernel_build = kernel_select(),
+)
+
+ddk_module(
+    name = "protected_memory_allocator",
+    srcs = glob(["protected_memory_allocator/*.c"]),
+    out = "protected_memory_allocator.ko",
+    hdrs = [":mali_kernel_headers"],
+    copts = CFLAGS_MODULE,
+    kernel_build = kernel_select(),
+)
+
