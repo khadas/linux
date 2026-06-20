@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config QUECTEL_PCIE_MHI
+	tristate "Quectel PCIe MHI driver"
+	depends on PCI
+	depends on NETDEVICES
+	depends on !MHI_BUS
+	help
+	  Enable the vendor PCIe MHI driver for Quectel 5G modules such
+	  as RM500Q/RG500Q.
+
+	  This driver carries its own MHI bus/controller implementation,
+	  UCI character devices, and Quectel network device support. Do not
+	  enable it together with the mainline MHI bus stack.
+

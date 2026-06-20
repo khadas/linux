@@ -21,6 +21,7 @@ obj-y				+= pwm/
 obj-y				+= leds/
 
 obj-y				+= pci/
+obj-$(CONFIG_QUECTEL_PCIE_MHI)	+= pcie_mhi/
 
 obj-$(CONFIG_PARISC)		+= parisc/
 obj-$(CONFIG_RAPIDIO)		+= rapidio/
