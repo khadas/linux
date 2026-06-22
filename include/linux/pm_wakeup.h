@@ -240,4 +240,21 @@ static inline int device_init_wakeup(struct device *dev, bool enable)
 	return 0;
 }
 
+static inline void k_wakeup_source_init(struct wakeup_source *ws,
+				      const char *name)
+{
+	if (ws) {
+		memset(ws, 0, sizeof(*ws));
+		ws->name = name;
+	}
+	wakeup_source_add(ws);
+}
+
+static inline void k_wakeup_source_trash(struct wakeup_source *ws)
+{
+	wakeup_source_remove(ws);
+       if (!ws)
+	   return;
+       __pm_relax(ws);
+}
 #endif /* _LINUX_PM_WAKEUP_H */
