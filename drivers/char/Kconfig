@@ -316,6 +316,17 @@ config DEVMEM
 	  memory.
 	  When in doubt, say "Y".
 
+config AMLOGIC_GPIOMEM
+	tristate "/dev/gpiomem rootless GPIO access via mmap() on Amlogic"
+	depends on OF && HAS_IOMEM
+	default y if ARCH_MESON
+	help
+	  Provides userspace with mmap() access to the Amlogic GPIO
+	  register page described by an "amlogic, gpiomem" device tree
+	  node. This is intended for compatibility with legacy userspace
+	  that expects /dev/gpiomem or /dev/gpiomem-ao nodes instead of
+	  using /dev/mem with hard-coded physical addresses.
+
 config NVRAM
 	tristate "/dev/nvram support"
 	depends on X86 || HAVE_ARCH_NVRAM_OPS
