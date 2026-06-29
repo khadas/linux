@@ -103,6 +103,11 @@ install_linux_image () {
 	cd /boot
 	ln -sfT dtb-${KERNELRELEASE} dtb 2> /dev/null || mv dtb-${KERNELRELEASE} dtb
 	cd - > /dev/null
+	echo dtb-${KERNELRELEASE} > /boot/.dtb.tmp
+	cd /boot/dtb/amlogic
+	[ ! -L /boot/dtb/amlogic/kvim-5.dtb.overlay.env ] && ln -fs ../../overlays/kvim-5.dtb.overlay.env kvim-5.dtb.overlay.env
+	[ ! -L /boot/dtb/amlogic/kvim-5.dtb.overlays ] && ln -fs ../../overlays/kvim-5.dtb.overlays kvim-5.dtb.overlays
+	cd - > /dev/null
 	exit 0
 	EOF
 
