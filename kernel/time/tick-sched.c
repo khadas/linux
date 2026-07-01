@@ -232,6 +232,13 @@ static void tick_sched_do_timer(struct tick_sched *ts, ktime_t now)
 	if (tick_cpu == cpu) {
 		tick_do_update_jiffies64(now);
 		trace_android_vh_jiffies_update(NULL);
+
+#ifdef CONFIG_PREEMPT_RT
+		if (tick_cpu != 7) {
+			WRITE_ONCE(tick_do_timer_cpu, 7);
+			pr_info("set tick_cpu=7\n");
+		}
+#endif
 	}
 
 	/*

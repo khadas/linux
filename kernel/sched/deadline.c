@@ -1829,6 +1829,7 @@ void dl_server_update(struct sched_dl_entity *dl_se, s64 delta_exec)
  */
 void dl_server_start(struct sched_dl_entity *dl_se)
 {
+#ifndef CONFIG_PREEMPT_RT
 	struct rq *rq = dl_se->rq;
 
 	/*
@@ -1857,6 +1858,7 @@ void dl_server_start(struct sched_dl_entity *dl_se)
 	enqueue_dl_entity(dl_se, ENQUEUE_WAKEUP);
 	if (!dl_task(dl_se->rq->curr) || dl_entity_preempt(dl_se, &rq->curr->dl))
 		resched_curr(dl_se->rq);
+#endif
 }
 
 void dl_server_stop(struct sched_dl_entity *dl_se)

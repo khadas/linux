@@ -8860,6 +8860,20 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	int target_cpu = -1;
 	/* SD_flags and WF_flags share the first nibble */
 	int sd_flag = wake_flags & 0xF;
+#ifdef CONFIG_PREEMPT_RT
+	static int big_cpu = 6;
+
+	//prefer big cpus for fork task
+	if (wake_flags & WF_FORK) {
+		if (cpumask_test_cpu(big_cpu, p->cpus_ptr)) {
+			int tmp_cpu = big_cpu;
+
+			//switch big cpus
+			big_cpu = big_cpu == 6 ? 7 : 6;
+			return tmp_cpu;
+		}
+	}
+#endif
 
 	if (trace_android_rvh_select_task_rq_fair_enabled() &&
 	    !(sd_flag & SD_BALANCE_FORK))
