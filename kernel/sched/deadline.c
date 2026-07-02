@@ -2640,6 +2640,11 @@ again:
 	WARN_ON_ONCE(!dl_se);
 
 	if (dl_server(dl_se)) {
+#ifdef CONFIG_PREEMPT_RT
+		if (rq->rt.rt_nr_running > 0)
+			return NULL;
+#endif
+
 		p = dl_se->server_pick_task(dl_se);
 		if (!p) {
 			dl_server_stop(dl_se);
