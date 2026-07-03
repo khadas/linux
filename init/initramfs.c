@@ -19,6 +19,17 @@
 #include <linux/umh.h>
 #include <linux/security.h>
 
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+#include <linux/amlogic/amfc.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/of_fdt.h>
+#include <linux/of_address.h>
+#include <asm/sections.h>
+#include <linux/kernel.h>
+#include <linux/byteorder/generic.h>
+#include <linux/libfdt.h>
+#endif /* CONFIG_AMLOGIC_FREERTOS_C4 */
+
 #include "do_mounts.h"
 
 static __initdata bool csum_present;
@@ -703,8 +714,131 @@ static void __init populate_initrd_image(char *err)
 }
 #endif /* CONFIG_BLK_DEV_RAM */
 
-static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+static bool storage_async_load_ramdisk __initdata;
+static int __init storage_async_load_ramdisk_setup(char *str)
 {
+	return kstrtobool(str, &storage_async_load_ramdisk) == 0;
+}
+__setup("storage_async_load_ramdisk=", storage_async_load_ramdisk_setup);
+
+#define NFC_INFO_BUF		(0xf3c23800 + 1024)		// SOC relative!!!
+#define ECC_COMPLETE		BIT(31)
+#define SD_EMMC_STATUS		(0xfe08c000 + 0x48)
+#define STATUS_END_OF_CHAIN	BIT(13)
+
+void __iomem *nfc_dma_saved_status;
+void __iomem *sd_emmc_status;
+
+struct amfc_bin_hdr {
+	unsigned int magic;
+	u32 total_sz;
+	u32 comp_sz;
+};
+
+#define AMFC_BIN_HDR	0x54535a40
+
+static int __init free_rootfs_memory(void)
+{
+	struct device_node *rootfs_reserved;
+	struct reserved_mem *rmem;
+	phys_addr_t dtb_phys = 0, dtb_end = 0;
+	uint32_t dtb_size = 0;
+
+	rootfs_reserved = of_find_compatible_node(NULL, NULL, "amlogic, aml_rootfs_memory");
+	if (!rootfs_reserved) {
+		pr_err("rootfs_reserved device node find error\n");
+		return 1;
+	}
+
+	rmem = of_reserved_mem_lookup(rootfs_reserved);
+	if (!rmem) {
+		pr_err("%s no such reserved mem\n", (char *)rootfs_reserved->name);
+		return 1;
+	}
+
+	if (!rmem->base || !rmem->size) {
+		pr_err("%s unexpected reserved memory\n", (char *)rootfs_reserved->name);
+		return 1;
+	}
+
+	pr_info("Rootfs reserved: 0x%llx, 0x%llx\n",
+			(unsigned long long)rmem->base,
+			(unsigned long long)(rmem->base + rmem->size));
+
+	if (initial_boot_params) {
+		const struct fdt_header *fdt = (const struct fdt_header *)initial_boot_params;
+		dtb_size = be32_to_cpu(fdt->totalsize);
+		dtb_phys = virt_to_phys(initial_boot_params);
+		dtb_end = dtb_phys + dtb_size;
+		pr_err("dtb reserved: 0x%llx, 0x%llx\n",
+				(unsigned long long)dtb_phys,
+				(unsigned long long)dtb_end);
+	} else {
+		pr_warn("initial_boot_params is NULL, cannot check DTB location\n");
+	}
+
+	extern phys_addr_t phys_initrd_start;
+	extern unsigned long phys_initrd_size;
+
+	if (phys_initrd_start && phys_initrd_size) {
+		phys_addr_t initrd_phys_start = phys_initrd_start;
+		phys_addr_t initrd_phys_end = phys_initrd_start + phys_initrd_size;
+		pr_err("Initrd reserved: 0x%llx, 0x%llx\n",
+				(unsigned long long)initrd_phys_start,
+				(unsigned long long)initrd_phys_end);
+
+		if (rmem->base < initrd_phys_end && rmem->base + rmem->size > initrd_phys_start) {
+			pr_err("rootfs reserved overlaps initrd [0x%llx, 0x%llx)\n",
+			(unsigned long long)initrd_phys_start,
+			(unsigned long long)initrd_phys_end);
+			dump_stack();
+		}
+	} else {
+		pr_err("Could not read initrd start end addr, skip overlap check.\n");
+	}
+
+	extern char _text[], _end[];
+	phys_addr_t kstart = virt_to_phys(_text);
+	phys_addr_t kend = virt_to_phys(_end);
+	pr_info("kernel image 0x%llx, 0x%llx\n",
+			(unsigned long long)kstart, (unsigned long long)kend);
+
+	if (rmem->base < kend && rmem->base + rmem->size > kstart)  {
+		pr_err("ERROR: rootfs reserved overlaps kernel image [0x%llx, 0x%llx), ABORT!\n",
+			(unsigned long long)kstart, (unsigned long long)kend);
+			dump_stack();
+	}
+
+	if (dtb_phys && dtb_end) {
+		if (rmem->base < dtb_end && rmem->base + rmem->size > dtb_phys) {
+			pr_err("rootfs reserved overlaps  dtb reserved[0x%llx, 0x%llx)\n",
+				(unsigned long long)dtb_phys, (unsigned long long)dtb_end);
+			dump_stack();
+		}
+	}
+	free_reserved_area(__va(rmem->base),
+			   __va(PAGE_ALIGN(rmem->base + rmem->size)),
+			   0,
+			   "free_aml_rootfs_memory");
+	return 0;
+}
+#endif /* CONFIG_AMLOGIC_FREERTOS_C4 */
+
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+static void __init do_populate_rootfs(void)
+#else
+static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
+#endif
+{
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+	struct amfc_bin_hdr *amfc_hdr;
+	struct device_node *node;
+	unsigned long amfc_bin_start;
+	unsigned long amfc_bin_vir_start;
+	ktime_t start_time;
+#endif /* CONFIG_AMLOGIC_FREERTOS_C4 */
+
 	/* Load the built in initramfs */
 	char *err = unpack_to_rootfs(__initramfs_start, __initramfs_size);
 	if (err)
@@ -717,6 +851,76 @@ static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
 		printk(KERN_INFO "Trying to unpack rootfs image as initramfs...\n");
 	else
 		printk(KERN_INFO "Unpacking initramfs...\n");
+
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+	if (!storage_async_load_ramdisk) {
+		pr_err("storage no async load ramdisk ...\n");
+		goto async_load_timeout;
+	}
+
+	start_time = ktime_get();
+	node = of_find_node_by_path("/soc/mmc@fe08c000");
+	if (node) {
+		if (of_device_is_available(node)) {
+			sd_emmc_status = ioremap(SD_EMMC_STATUS, 32);
+			do {
+				if (ktime_us_delta(ktime_get(), start_time) > 1000000) {
+					pr_info("timeout<1s> for async loading initrd ...\n");
+					goto async_load_timeout;
+				}
+			} while (!(readl(sd_emmc_status) & STATUS_END_OF_CHAIN));
+			goto async_load_timeout;
+		} else {
+			pr_info("eMMC status: disabled\n");
+		}
+	} else {
+		pr_info("Not find eMMC node\n");
+	}
+
+	node = of_find_node_by_path("/soc/spi@fe08d000");
+	if (node) {
+		if (of_device_is_available(node)) {
+			nfc_dma_saved_status = ioremap(NFC_INFO_BUF, 64);
+			do {
+				if (ktime_us_delta(ktime_get(), start_time) > 1000000) {
+					pr_info("timeout<1s> for async loading initrd ...\n");
+					goto async_load_timeout;
+				}
+			} while (!(readl(nfc_dma_saved_status) & ECC_COMPLETE));
+		} else {
+			pr_info("SPI NOR status: disabled\n");
+		}
+	} else {
+		pr_info("Not find SPI NOR node\n");
+	}
+
+async_load_timeout:
+	pr_info("asyc loading time = %lld\n",
+	       ktime_us_delta(ktime_get(), start_time));
+
+	/*check amfc bin header.*/
+	amfc_bin_start = 0x1080000 - 0x40;
+	amfc_bin_vir_start = (unsigned long)phys_to_virt(amfc_bin_start);
+	amfc_hdr = (struct amfc_bin_hdr *)amfc_bin_vir_start;
+
+	if (amfc_hdr->magic == AMFC_BIN_HDR) {
+		while (amfc_probe_done() == 0) {
+			if (ktime_us_delta(ktime_get(), start_time) > 1000000) {
+				pr_err("timeout<1s> for wait amfc probe done...\n");
+				return;
+			}
+		}
+		if (amfc_decompress((void *)(amfc_bin_vir_start + sizeof(*amfc_hdr)),
+			(void *)initrd_start,
+			amfc_hdr->comp_sz,
+			amfc_hdr->total_sz, 0) < 0) {
+			pr_err("amfc decompress failed.\n");
+			goto done;
+		}
+	} else {
+		pr_err("not a amfc compress bin.\n");
+	}
+#endif /* CONFIG_AMLOGIC_FREERTOS_C4 */
 
 	err = unpack_to_rootfs((char *)initrd_start, initrd_end - initrd_start);
 	if (err) {
@@ -746,13 +950,22 @@ done:
 	initrd_end = 0;
 
 	init_flush_fput();
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+	if (free_rootfs_memory())
+		pr_err("Failed to free rootfs memory\n");
+#endif
 }
 
+#ifndef CONFIG_AMLOGIC_FREERTOS_C4
 static ASYNC_DOMAIN_EXCLUSIVE(initramfs_domain);
 static async_cookie_t initramfs_cookie;
+#endif
 
 void wait_for_initramfs(void)
 {
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+	return;
+#else
 	if (!initramfs_cookie) {
 		/*
 		 * Something before rootfs_initcall wants to access
@@ -764,16 +977,23 @@ void wait_for_initramfs(void)
 		return;
 	}
 	async_synchronize_cookie_domain(initramfs_cookie + 1, &initramfs_domain);
+#endif
 }
 EXPORT_SYMBOL_GPL(wait_for_initramfs);
 
 static int __init populate_rootfs(void)
 {
+#ifdef CONFIG_AMLOGIC_FREERTOS_C4
+	do_populate_rootfs();
+	usermodehelper_enable();
+	return 0;
+#else
 	initramfs_cookie = async_schedule_domain(do_populate_rootfs, NULL,
 						 &initramfs_domain);
 	usermodehelper_enable();
 	if (!initramfs_async)
 		wait_for_initramfs();
 	return 0;
+#endif
 }
 rootfs_initcall(populate_rootfs);

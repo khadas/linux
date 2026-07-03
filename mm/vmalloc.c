@@ -2113,7 +2113,11 @@ static unsigned long lazy_max_pages(void)
 
 	log = fls(num_online_cpus());
 
+#if IS_ENABLED(CONFIG_AMLOGIC_LINUX_S_OPTIMIZE)
+	return log * (8UL * 1024 * 1024 / PAGE_SIZE);
+#else
 	return log * (32UL * 1024 * 1024 / PAGE_SIZE);
+#endif
 }
 
 static atomic_long_t vmap_lazy_nr = ATOMIC_LONG_INIT(0);
@@ -2133,14 +2137,30 @@ static void
 reclaim_list_global(struct list_head *head)
 {
 	struct vmap_area *va, *n;
+#if IS_ENABLED(CONFIG_AMLOGIC_LINUX_S_OPTIMIZE)
+	int count = 0;
+#endif
 
 	if (list_empty(head))
 		return;
 
 	spin_lock(&free_vmap_area_lock);
+#if IS_ENABLED(CONFIG_AMLOGIC_LINUX_S_OPTIMIZE)
+	list_for_each_entry_safe(va, n, head, list) {
+#else
 	list_for_each_entry_safe(va, n, head, list)
+#endif
 		merge_or_add_vmap_area_augment(va,
 			&free_vmap_area_root, &free_vmap_area_list);
+#if IS_ENABLED(CONFIG_AMLOGIC_LINUX_S_OPTIMIZE)
+		if (++count >= 32) {
+			count = 0;
+			spin_unlock(&free_vmap_area_lock);
+			cond_resched();
+			spin_lock(&free_vmap_area_lock);
+		}
+	}
+#endif
 	spin_unlock(&free_vmap_area_lock);
 }
 
