@@ -385,6 +385,7 @@ MODULE_DESCRIPTION("Coda Distributed File System VFS interface");
 MODULE_ALIAS_CHARDEV_MAJOR(CODA_PSDEV_MAJOR);
 MODULE_LICENSE("GPL");
 MODULE_VERSION("7.2");
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 static int __init init_coda(void)
 {
@@ -435,4 +436,3 @@ static void __exit exit_coda(void)
 
 module_init(init_coda);
 module_exit(exit_coda);
-
