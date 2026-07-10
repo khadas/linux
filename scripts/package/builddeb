@@ -177,6 +177,52 @@ install_kernel_headers () {
 	cp "${KCONFIG_CONFIG}" "${pdir}/usr/src/linux-headers-${version}/.config"
 	cp include/config/auto.conf.cmd "${pdir}/usr/src/linux-headers-${version}/include/config/auto.conf.cmd"
 
+	if is_enabled CONFIG_AMLOGIC_DRIVER; then
+		common_drivers_dir=${COMMON_DRIVERS_DIR:-}
+
+		if [ -z "${common_drivers_dir}" ]; then
+			if [ -d "${srctree}/common_drivers" ]; then
+				common_drivers_dir=common_drivers
+			else
+				common_drivers_dir=../common_drivers
+			fi
+		fi
+
+		case "${common_drivers_dir}" in
+		/*)
+			common_drivers_path="${common_drivers_dir}";;
+		*)
+			common_drivers_path="${srctree}/${common_drivers_dir}";;
+		esac
+
+		amlogic_headers="${common_drivers_path}/include/linux/amlogic"
+		if [ -d "${amlogic_headers}" ]; then
+			mkdir -p "${pdir}/usr/include/linux"
+			rsync -mrl --include='*/' --include='*.h' --exclude='*' \
+				"${amlogic_headers}" "${pdir}/usr/include/linux"
+
+			mkdir -p "${pdir}/usr/src/linux-headers-${version}/include/linux"
+			rsync -mrl --include='*/' --include='*.h' --exclude='*' \
+				"${amlogic_headers}" "${pdir}/usr/src/linux-headers-${version}/include/linux"
+		fi
+
+		amlogic_uapi_headers="${common_drivers_path}/include/uapi/amlogic"
+		if [ -d "${amlogic_uapi_headers}" ]; then
+			mkdir -p "${pdir}/usr/include/linux"
+			rsync -mrl --include='*/' --include='*.h' --exclude='*' \
+				"${amlogic_uapi_headers}" "${pdir}/usr/include/linux"
+		fi
+
+		for f in ion.h; do
+			if [ -f "${srctree}/include/uapi/linux/${f}" ]; then
+				install -D -m 0644 "${srctree}/include/uapi/linux/${f}" \
+					"${pdir}/usr/include/linux/${f}"
+			fi
+		done
+
+		rm -f "${pdir}/usr/include/linux/dma-heap.h"
+	fi
+
 	mkdir -p $pdir/lib/modules/$version/
 	ln -s /usr/src/linux-headers-$version $pdir/lib/modules/$version/build
 
