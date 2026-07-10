@@ -172,6 +172,18 @@ install_linux_image_dbg () {
 install_kernel_headers () {
 	pdir=debian/$1
 	version=${KERNELRELEASE}
+	headers_cc="${DEB_HOST_GNU_TYPE}-gcc"
+
+	if is_enabled CONFIG_GENDWARFKSYMS && [ "${headers_cc}" != "${HOSTCC}" ]; then
+		tmp="${TMPDIR:-/tmp}/linux-headers-cc-test.$$"
+
+		if ! printf 'int main(void) { return 0; }\n' |
+		     "${headers_cc}" -x c - -o "${tmp}" -ldw -lelf -lz >/dev/null 2>&1; then
+			echo "warning: ${headers_cc} cannot link gendwarfksyms dependencies; using native host tools for linux-headers" >&2
+			headers_cc="${HOSTCC}"
+		fi
+		rm -f "${tmp}"
+	fi
 
 	CC="${headers_cc}" "${srctree}/scripts/package/install-extmod-build" "${pdir}/usr/src/linux-headers-${version}"
 	cp "${KCONFIG_CONFIG}" "${pdir}/usr/src/linux-headers-${version}/.config"
