@@ -262,7 +262,7 @@ install_kernel_headers () {
 	rm -f scripts/mod/modpost scripts/mod/mk_elfconfig scripts/mod/*.o \
 		scripts/mod/.*.cmd scripts/mod/elfconfig.h \
 		scripts/mod/devicetable-offsets.h scripts/mod/devicetable-offsets.s
-	make -j\${jobs} -s M=scripts/mod/ > /dev/null 2>&1
+	make -j\${jobs} -s ARCH=${ARCH} M=scripts/mod/ > /dev/null 2>&1
 
 	exit 0
 	EOF
