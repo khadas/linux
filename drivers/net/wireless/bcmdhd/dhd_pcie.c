@@ -126,7 +126,7 @@
 
 #define MEMBLOCK	2048		/* Block size used for downloading of dongle image */
 #ifdef LINUX
-#define MAX_WKLK_IDLE_CHECK	3 /* times dhd_wake_lock checked before deciding not to suspend */
+#define MAX_WKLK_IDLE_CHECK	100 /* times dhd_wake_lock checked before deciding not to suspend */
 #endif /* LINUX */
 
 #define	DHD_MAX_ITEMS_HPP_TXCPL_RING	512
@@ -18138,7 +18138,7 @@ dhd_bus_set_signature_path(struct dhd_bus *bus, char *sig_path)
 	strlcpy(bus->fwsig_filename, sig_path, sizeof(bus->fwsig_filename));
 }
 
-#define BUS_SLEEP_WAIT_CNT	3
+#define BUS_SLEEP_WAIT_CNT	25
 #define BUS_SLEEP_WAIT_MS	20
 int
 dhd_bus_sleep(dhd_pub_t *dhdp, bool sleep, uint32 *intstatus)

@@ -10247,6 +10247,11 @@ wl_cfg80211_soft_suspend(struct net_device *dev, bool suspend)
 	cfg->soft_suspend = suspend;
 
 #ifdef OEM_ANDROID
+	if (suspend) {
+		/* Suspend programs PM directly; do not let pending PM work hold suspend. */
+		wl_add_remove_pm_enable_work(cfg, WL_PM_WORKQ_DEL);
+	}
+
 	/* Apply cfg80211 settings for display on/off transition */
 	wl_apply_sta_role_settings(cfg, suspend);
 #endif /* OEM_ANDROID */
