@@ -54,6 +54,21 @@ static u8 dist_prio_nmi __ro_after_init = GICV3_PRIO_NMI;
 
 #define GIC_IRQ_TYPE_PARTITION	(GIC_IRQ_TYPE_LPI + 1)
 
+#ifdef CONFIG_PREEMPT_RT
+static struct cpumask gic_1ofn_allowed_cpus;
+
+static int __init gic_1ofn_cpus_setup(char *str)
+{
+	if (cpulist_parse(str, &gic_1ofn_allowed_cpus)) {
+		pr_err("GICv3: Invalid gic_1ofn_cpus=%s\n", str);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+early_param("gic_1ofn_cpus", gic_1ofn_cpus_setup);
+#endif
+
 static struct cpumask broken_rdists __read_mostly __maybe_unused;
 
 struct redist_region {
@@ -1349,6 +1364,26 @@ static int gic_dist_supports_lpis(void)
 		!gicv3_nolpi);
 }
 
+#ifdef CONFIG_PREEMPT_RT
+static void gic_set_redist_dpg1ns(void)
+{
+	void __iomem *rbase = gic_data_rdist_rd_base();
+	u32 ctlr;
+	int cpu = smp_processor_id();
+
+	if (cpumask_weight(&gic_1ofn_allowed_cpus) == 0)
+		return;
+
+	if (!cpumask_test_cpu(cpu, &gic_1ofn_allowed_cpus)) {
+		ctlr = readl_relaxed(rbase + GICR_CTLR);
+		ctlr |= BIT(25);
+		writel_relaxed(ctlr, rbase + GICR_CTLR);
+		gic_redist_wait_for_rwp();
+		pr_info("GICv3: CPU%d DPG1NS set (excluded from 1-of-N)\n", cpu);
+	}
+}
+#endif
+
 void gic_v3_cpu_init(void)
 {
 	void __iomem *rbase;
@@ -1376,6 +1411,9 @@ void gic_v3_cpu_init(void)
 
 	/* initialise system registers */
 	gic_cpu_sys_reg_init();
+#ifdef CONFIG_PREEMPT_RT
+	gic_set_redist_dpg1ns();
+#endif
 }
 EXPORT_SYMBOL_GPL(gic_v3_cpu_init);
 
@@ -1512,6 +1550,31 @@ static int gic_set_affinity(struct irq_data *d, const struct cpumask *mask_val,
 	void __iomem *reg;
 	int enabled;
 	u64 val;
+
+#ifdef CONFIG_PREEMPT_RT
+	if (cpumask_weight(mask_val) > 1 &&
+		cpumask_weight(&gic_1ofn_allowed_cpus) > 0) {
+		if (gic_irq_in_rdist(d))
+			return -EINVAL;
+
+		enabled = gic_peek_irq(d, GICD_ISENABLER);
+		if (enabled)
+			gic_mask_irq(d);
+
+		offset = convert_offset_index(d, GICD_IROUTER, &index);
+		reg = gic_dist_base(d) + offset + (index * 8);
+
+		val = readq_relaxed(reg);
+		val |= BIT(31);
+		gic_write_irouter(val, reg);
+
+		if (enabled)
+			gic_unmask_irq(d);
+
+		irq_data_update_effective_affinity(d, &gic_1ofn_allowed_cpus);
+		return IRQ_SET_MASK_OK_DONE;
+	}
+#endif
 
 	if (force)
 		cpu = cpumask_first(mask_val);
