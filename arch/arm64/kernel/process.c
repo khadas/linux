@@ -75,6 +75,11 @@ EXPORT_SYMBOL(__stack_chk_guard);
 void (*pm_power_off)(void);
 EXPORT_SYMBOL_GPL(pm_power_off);
 
+#if IS_MODULE(CONFIG_AMLOGIC_USER_FAULT) && !defined(CONFIG_KPROBES)
+void (*aml_show_regs_begin)(struct pt_regs *param_regs);
+EXPORT_SYMBOL_GPL(aml_show_regs_begin);
+#endif
+
 #ifdef CONFIG_HOTPLUG_CPU
 void __noreturn arch_cpu_idle_dead(void)
 {
@@ -222,7 +227,10 @@ void __show_regs(struct pt_regs *regs)
 #ifdef CONFIG_AMLOGIC_USER_FAULT
 	show_user_fault_info(regs, lr, sp);
 #endif /* CONFIG_AMLOGIC_USER_FAULT */
-
+#if IS_MODULE(CONFIG_AMLOGIC_USER_FAULT) && !defined(CONFIG_KPROBES)
+	if (aml_show_regs_begin)
+		aml_show_regs_begin(regs);
+#endif
 	show_regs_print_info(KERN_DEFAULT);
 	print_pstate(regs);
 

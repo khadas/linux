@@ -245,7 +245,9 @@ unsigned long kallsyms_lookup_name(const char *name)
 
 	return module_kallsyms_lookup_name(name);
 }
-
+#ifndef CONFIG_KPROBES
+EXPORT_SYMBOL_GPL(kallsyms_lookup_name);
+#endif
 /*
  * Iterate over all symbols in vmlinux.  For symbols from modules use
  * module_kallsyms_on_each_symbol instead.

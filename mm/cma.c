@@ -53,6 +53,13 @@
 #include <trace/hooks/mm.h>
 #endif
 
+#if defined(CONFIG_AMLOGIC_CMA) && defined(CONFIG_AMLOGIC_DEBUG_ATRACE) && !defined(CONFIG_KPROBES)
+int (*aml_cma_alloc_begin)(void *data, struct cma *cma, unsigned long count);
+EXPORT_SYMBOL_GPL(aml_cma_alloc_begin);
+int (*aml_cma_alloc_end)(void *data, struct cma *cma, unsigned long count);
+EXPORT_SYMBOL_GPL(aml_cma_alloc_end);
+#endif
+
 EXPORT_TRACEPOINT_SYMBOL_GPL(cma_alloc_start);
 EXPORT_TRACEPOINT_SYMBOL_GPL(cma_alloc_finish);
 EXPORT_TRACEPOINT_SYMBOL_GPL(cma_alloc_busy_retry);
@@ -661,7 +668,18 @@ EXPORT_SYMBOL_GPL(__cma_alloc);
 struct page *cma_alloc(struct cma *cma, unsigned long count,
 		       unsigned int align, bool no_warn)
 {
+#if defined(CONFIG_AMLOGIC_CMA) && defined(CONFIG_AMLOGIC_DEBUG_ATRACE) && !defined(CONFIG_KPROBES)
+	unsigned long long time;
+	struct page *page;
+	if (aml_cma_alloc_begin)
+		aml_cma_alloc_begin(&time, cma, count);
+	page = __cma_alloc(cma, count, align, GFP_KERNEL | (no_warn ? __GFP_NOWARN : 0));
+	if (aml_cma_alloc_end)
+		aml_cma_alloc_end(&time, cma, count);
+	return page;
+#else
 	return __cma_alloc(cma, count, align, GFP_KERNEL | (no_warn ? __GFP_NOWARN : 0));
+#endif
 }
 EXPORT_SYMBOL_GPL(cma_alloc);
 

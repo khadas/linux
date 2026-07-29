@@ -105,6 +105,14 @@
 #warning Unfortunate NUMA and NUMA Balancing config, growing page-frame for last_cpupid.
 #endif
 
+#if defined(CONFIG_AMLOGIC_DEBUG_ATRACE) && !defined(CONFIG_KPROBES)
+int (*aml_handle_mm_fault_begin)(void *data, struct vm_area_struct *vma, unsigned long address);
+EXPORT_SYMBOL_GPL(aml_handle_mm_fault_begin);
+
+int (*aml_handle_mm_fault_end)(void *data, struct vm_area_struct *vma, unsigned long address);
+EXPORT_SYMBOL_GPL(aml_handle_mm_fault_end);
+#endif
+
 #ifndef CONFIG_NUMA
 unsigned long max_mapnr;
 EXPORT_SYMBOL(max_mapnr);
@@ -6227,7 +6235,11 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 	struct mm_struct *mm = vma->vm_mm;
 	vm_fault_t ret;
 	bool is_droppable;
-
+#if defined(CONFIG_AMLOGIC_DEBUG_ATRACE) && !defined(CONFIG_KPROBES)
+	unsigned long long start_time;
+	if (aml_handle_mm_fault_begin)
+		aml_handle_mm_fault_begin(&start_time, vma, address);
+#endif
 	__set_current_state(TASK_RUNNING);
 
 	ret = sanitize_fault_flags(vma, &flags);
@@ -6282,7 +6294,10 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 	}
 out:
 	mm_account_fault(mm, regs, address, flags, ret);
-
+#if defined(CONFIG_AMLOGIC_DEBUG_ATRACE) && !defined(CONFIG_KPROBES)
+	if (aml_handle_mm_fault_end)
+		aml_handle_mm_fault_end(&start_time, vma, address);
+#endif
 	return ret;
 }
 EXPORT_SYMBOL_GPL(handle_mm_fault);

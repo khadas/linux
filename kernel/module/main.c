@@ -78,6 +78,10 @@
 DEFINE_MUTEX(module_mutex);
 LIST_HEAD(modules);
 
+#if IS_ENABLED(CONFIG_AMLOGIC_GKI_TOOL) && !defined(CONFIG_KPROBES)
+static struct delayed_work mod_free_work;
+#endif
+
 /* Work queue for freeing init sections in success case */
 static void do_free_init(struct work_struct *w);
 static DECLARE_WORK(init_free_wq, do_free_init);
@@ -3070,7 +3074,12 @@ static noinline int do_init_module(struct module *mod)
 	 * flush_module_init_free_work().
 	 */
 	if (llist_add(&freeinit->node, &init_free_list))
+#ifdef CONFIG_KPROBES
 		schedule_work(&init_free_wq);
+#elif IS_ENABLED(CONFIG_AMLOGIC_GKI_TOOL)
+		INIT_DELAYED_WORK(&mod_free_work, do_free_init);
+	queue_delayed_work(system_unbound_wq, &mod_free_work, 60 * HZ);
+#endif
 
 	mutex_unlock(&module_mutex);
 	wake_up_all(&module_wq);

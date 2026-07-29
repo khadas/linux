@@ -23,6 +23,13 @@
 static struct kmem_cache *cic_entry_slab;
 static struct kmem_cache *dic_entry_slab;
 
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+int (*aml_zstd_decompress_pages_begin)(struct decompress_io_ctx *dic);
+EXPORT_SYMBOL_GPL(aml_zstd_decompress_pages_begin);
+int (*aml_zstd_compress_pages)(struct compress_ctx *cc);
+EXPORT_SYMBOL_GPL(aml_zstd_compress_pages);
+#endif
+
 static void *page_array_alloc(struct f2fs_sb_info *sbi, int nr)
 {
 	unsigned int size = sizeof(struct page *) * nr;
@@ -326,6 +333,10 @@ static const struct f2fs_compress_ops f2fs_lz4_ops = {
 #ifdef CONFIG_F2FS_FS_ZSTD
 static int zstd_init_compress_ctx(struct compress_ctx *cc)
 {
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+	cc->clen = cc->rlen - PAGE_SIZE - COMPRESS_HEADER_SIZE;
+	return 0;
+#endif
 	zstd_parameters params;
 	zstd_cstream *stream;
 	void *workspace;
@@ -360,6 +371,9 @@ static int zstd_init_compress_ctx(struct compress_ctx *cc)
 
 static void zstd_destroy_compress_ctx(struct compress_ctx *cc)
 {
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+	return;
+#endif
 	vfree(cc->private);
 	cc->private = NULL;
 	cc->private2 = NULL;
@@ -367,6 +381,10 @@ static void zstd_destroy_compress_ctx(struct compress_ctx *cc)
 
 static int zstd_compress_pages(struct compress_ctx *cc)
 {
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+	if (aml_zstd_compress_pages)
+		return aml_zstd_compress_pages(cc);
+#endif
 	zstd_cstream *stream = cc->private2;
 	zstd_in_buffer inbuf;
 	zstd_out_buffer outbuf;
@@ -411,6 +429,9 @@ static int zstd_compress_pages(struct compress_ctx *cc)
 
 static int zstd_init_decompress_ctx(struct decompress_io_ctx *dic)
 {
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+	return 0;
+#endif
 	zstd_dstream *stream;
 	void *workspace;
 	unsigned int workspace_size;
@@ -439,6 +460,9 @@ static int zstd_init_decompress_ctx(struct decompress_io_ctx *dic)
 
 static void zstd_destroy_decompress_ctx(struct decompress_io_ctx *dic)
 {
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+	return;
+#endif
 	vfree(dic->private);
 	dic->private = NULL;
 	dic->private2 = NULL;
@@ -446,6 +470,10 @@ static void zstd_destroy_decompress_ctx(struct decompress_io_ctx *dic)
 
 static int zstd_decompress_pages(struct decompress_io_ctx *dic)
 {
+#if defined(CONFIG_AMLOGIC_F2FS) && !defined(CONFIG_KPROBES)
+	if (aml_zstd_decompress_pages_begin)
+		return aml_zstd_decompress_pages_begin(dic);
+#endif
 	zstd_dstream *stream = dic->private2;
 	zstd_in_buffer inbuf;
 	zstd_out_buffer outbuf;
