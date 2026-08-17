@@ -259,9 +259,16 @@ static void tick_sched_do_timer(struct tick_sched *ts, ktime_t now)
 	if (tick_sched_flag_test(ts, TS_FLAG_INIDLE))
 		ts->got_idle_tick = 1;
 }
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+extern int check_urgent_timer(int cpu, int is_tick, char *reason);
+#endif
 
 static void tick_sched_handle(struct tick_sched *ts, struct pt_regs *regs)
 {
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	if (check_urgent_timer(raw_smp_processor_id(), 1, "tick"))
+		return;
+#endif
 	/*
 	 * When we are idle and the tick is stopped, we have to touch
 	 * the watchdog as we might not schedule for a really long

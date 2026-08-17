@@ -12079,6 +12079,10 @@ static int should_we_balance(struct lb_env *env)
 	return group_balance_cpu(sg) == env->dst_cpu;
 }
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+extern int check_urgent_timer(int cpu, int is_tick, char *reason);
+#endif
+
 /*
  * Check this_cpu to ensure it is balanced within domain. Attempt to move
  * tasks if there is an imbalance.
@@ -12293,6 +12297,9 @@ more_balance:
 			preempt_disable();
 			raw_spin_rq_unlock_irqrestore(busiest, flags);
 			if (active_balance) {
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+				if (!check_urgent_timer(cpu_of(busiest), 0, "active_balance"))
+#endif
 				stop_one_cpu_nowait(cpu_of(busiest),
 					active_load_balance_cpu_stop, busiest,
 					&busiest->active_balance_work);

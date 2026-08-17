@@ -6123,6 +6123,11 @@ unsigned int nr_iowait(void)
 }
 
 #ifdef CONFIG_SMP
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+#include <linux/moduleparam.h>
+static int sched_exec_mode; //0:disable 1:enable 2:debug
+core_param(sched_exec_mode, sched_exec_mode, int, 0644);
+#endif
 
 /*
  * sched_exec - execve() is a valuable balancing opportunity, because at
@@ -6135,12 +6140,26 @@ void sched_exec(void)
 	int dest_cpu;
 	bool cond = false;
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	if (!sched_exec_mode)
+		return;
+#endif
+
 	trace_android_rvh_sched_exec(&cond);
 	if (cond)
 		return;
 
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+		/* select a different cpu to trigger migration */
+		if (sched_exec_mode == 2) {
+			if (smp_processor_id() == 0)
+				dest_cpu = 1;
+			else
+				dest_cpu = 0;
+		}
+#endif
 		if (dest_cpu == smp_processor_id())
 			return;
 

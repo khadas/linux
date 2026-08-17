@@ -2162,6 +2162,9 @@ static struct rq *find_lock_lowest_rq(struct task_struct *task, struct rq *rq)
 	return lowest_rq;
 }
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+extern int check_urgent_timer(int cpu, int is_tick, char *reason);
+#endif
 /*
  * If the current CPU has more than one RT task, see if the non
  * running task can migrate over to a CPU that is running a task
@@ -2224,6 +2227,9 @@ retry:
 		if (push_task) {
 			preempt_disable();
 			raw_spin_rq_unlock(rq);
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+			if (!check_urgent_timer(rq->cpu, 0, "push_rt_task"))
+#endif
 			stop_one_cpu_nowait(rq->cpu, push_cpu_stop,
 					    push_task, &rq->push_work);
 			preempt_enable();
@@ -2564,6 +2570,9 @@ skip:
 		if (push_task) {
 			preempt_disable();
 			raw_spin_rq_unlock(this_rq);
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+			if (!check_urgent_timer(src_rq->cpu, 0, "pull_rt_task"))
+#endif
 			stop_one_cpu_nowait(src_rq->cpu, push_cpu_stop,
 					    push_task, &src_rq->push_work);
 			preempt_enable();

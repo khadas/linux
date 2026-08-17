@@ -2082,10 +2082,167 @@ int nanosleep_copyout(struct restart_block *restart, struct timespec64 *ts)
 	return -ERESTART_RESTARTBLOCK;
 }
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+#include <linux/sched/clock.h>
+#include <linux/moduleparam.h>
+
+#define URGENT_TIEMR_CNT 5
+
+struct urgent_timer_range {
+	unsigned long long start;
+	unsigned long long end;
+};
+
+struct urgent_timer_info {
+	struct urgent_timer_range ranges[URGENT_TIEMR_CNT];
+	int skip_cnt;
+} ____cacheline_aligned;
+
+static struct urgent_timer_info timer_infos[NR_CPUS];
+
+static int urgent_timer_enable = 1;
+core_param(urgent_timer_enable, urgent_timer_enable, int, 0644);
+
+static int urgent_timer_prio = 0;
+core_param(urgent_timer_prio, urgent_timer_prio, int, 0644);
+
+static int urgent_timer_start_thresh = 50000;
+core_param(urgent_timer_start_thresh, urgent_timer_start_thresh, int, 0644);
+
+static int urgent_timer_end_thresh = 50000;
+core_param(urgent_timer_end_thresh, urgent_timer_end_thresh, int, 0644);
+
+static int urgent_timer_max_skip = 10;
+core_param(urgent_timer_max_skip, urgent_timer_max_skip, int, 0644);
+
+static int urgent_timer_debug;
+core_param(urgent_timer_debug, urgent_timer_debug, int, 0644);
+
+static void update_urgent_timer(struct hrtimer_sleeper *t, enum hrtimer_mode mode)
+{
+	ktime_t delta, now;
+	unsigned long long now_time, urgent_time_start, urgent_time_end;
+	long long delta_ns;
+	unsigned long flags;
+	int cpu, i;
+	struct urgent_timer_range *ranges;
+
+	if (!urgent_timer_enable)
+		return;
+
+	raw_local_irq_save(flags);
+	cpu = raw_smp_processor_id();
+
+	now = t->timer.base->get_time();
+	now_time = sched_clock();
+
+	if (mode & HRTIMER_MODE_REL)
+		delta = hrtimer_get_softexpires(&t->timer);
+	else
+		delta = ktime_sub(hrtimer_get_softexpires(&t->timer), now);
+
+	delta_ns = ktime_to_ns(delta);
+	urgent_time_start = now_time + delta_ns - urgent_timer_start_thresh;
+	urgent_time_end = now_time + delta_ns + urgent_timer_end_thresh;
+	ranges = &timer_infos[cpu].ranges[0];
+
+	for (i = 0; i < URGENT_TIEMR_CNT; i++) {
+		//this range is empty or expired
+		if (ranges[i].end == 0 || now_time > ranges[i].end) {
+			ranges[i].start = urgent_time_start;
+			wmb();
+			ranges[i].end = urgent_time_end;
+
+			if (urgent_timer_debug)
+				trace_printk("update urgent timer:%d delta:%lld (%lld -> %lld)\n", i, delta_ns, ranges[i].start, ranges[i].end);
+
+			break;
+		}
+	}
+
+	if (i == URGENT_TIEMR_CNT)
+		pr_info("cpu:%d update urgent time failed\n", cpu);
+
+	raw_local_irq_restore(flags);
+}
+
+/* return 1 cpu is urgent timer range */
+int check_urgent_timer(int cpu, int is_tick, char *reason)
+{
+	unsigned long long now_time, start, end;
+	struct urgent_timer_range *ranges;
+	unsigned long flags;
+	int i, ret;
+
+	if (!urgent_timer_enable)
+		return 0;
+
+	if (is_tick && current->prio <= urgent_timer_prio) {
+		if (timer_infos[cpu].skip_cnt++ > urgent_timer_max_skip) {
+			timer_infos[cpu].skip_cnt = 0;
+			ret = 0;
+		} else {
+			ret = 1;
+		}
+
+		if (urgent_timer_debug)
+			trace_printk("current max rt: reason=%s skip_cnt=%d ret=%d\n", reason, timer_infos[cpu].skip_cnt, ret);
+
+		goto out;
+	}
+
+	raw_local_irq_save(flags);
+
+	now_time = sched_clock();
+	ranges = &timer_infos[cpu].ranges[0];
+	for (i = 0; i < URGENT_TIEMR_CNT; i++) {
+		end = ranges[i].end;
+
+		if (end) {
+			rmb();
+			start = ranges[i].start;
+
+			if (now_time > start && now_time < end) {
+				if (is_tick && timer_infos[cpu].skip_cnt++ > urgent_timer_max_skip) {
+					timer_infos[cpu].skip_cnt = 0;
+					ret = 0;
+				} else {
+					ret = 1;
+				}
+
+				if (urgent_timer_debug)
+					trace_printk("find urgent timer: reason=%s cpu=%d skip_cnt=%d ret=%d\n", reason, cpu, timer_infos[cpu].skip_cnt, ret);
+
+				break;
+			}
+		}
+	}
+
+	if (i == URGENT_TIEMR_CNT) {
+		if (urgent_timer_debug)
+			trace_printk("no urgent timer: cpu=%d reason=%s\n", cpu, reason);
+
+		if (is_tick)
+			timer_infos[cpu].skip_cnt = 0;
+
+		ret = 0;
+	}
+	raw_local_irq_restore(flags);
+
+out:
+	return ret;
+}
+EXPORT_SYMBOL(check_urgent_timer);
+#endif
+
 static int __sched do_nanosleep(struct hrtimer_sleeper *t, enum hrtimer_mode mode)
 {
 	struct restart_block *restart;
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	if (current->prio <= urgent_timer_prio)
+		update_urgent_timer(t, mode);
+#endif
 	do {
 		set_current_state(TASK_INTERRUPTIBLE|TASK_FREEZABLE);
 		hrtimer_sleeper_start_expires(t, mode);
