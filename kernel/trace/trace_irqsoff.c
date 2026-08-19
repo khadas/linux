@@ -20,6 +20,17 @@
 
 #include <trace/events/preemptirq.h>
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+#include <linux/delay.h>
+#include <linux/moduleparam.h>
+static int aml_irqsoff_en = 0;
+
+static int aml_irqsoff_stack_thresh = 30;
+module_param(aml_irqsoff_stack_thresh, int, 0644);
+
+struct trace_array_cpu __percpu *aml_data;
+#endif
+
 #if defined(CONFIG_IRQSOFF_TRACER) || defined(CONFIG_PREEMPT_TRACER)
 static struct trace_array		*irqsoff_trace __read_mostly;
 static int				tracer_enabled __read_mostly;
@@ -378,6 +389,32 @@ start_critical_timing(unsigned long ip, unsigned long parent_ip)
 	if (!tracer_enabled || !tracing_is_enabled())
 		return;
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	if (aml_irqsoff_en) {
+		cpu = raw_smp_processor_id();
+
+		if (per_cpu(tracing_cpu, cpu))
+			return;
+
+		data = per_cpu_ptr(aml_data, cpu);
+
+		if (unlikely(!data) || atomic_read(&data->disabled))
+			return;
+
+		atomic_inc(&data->disabled);
+
+		data->preempt_timestamp = ftrace_now(cpu);
+		data->critical_start = parent_ip ? : ip;
+
+		trace_start_critical_timing((void *)ip, (void *)parent_ip);
+
+		per_cpu(tracing_cpu, cpu) = 1;
+
+		atomic_dec(&data->disabled);
+
+		return;
+	}
+#endif
 	cpu = raw_smp_processor_id();
 
 	if (per_cpu(tracing_cpu, cpu))
@@ -418,6 +455,29 @@ stop_critical_timing(unsigned long ip, unsigned long parent_ip)
 
 	if (!tracer_enabled || !tracing_is_enabled())
 		return;
+
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	if (aml_irqsoff_en) {
+		unsigned long long latency;
+		data = per_cpu_ptr(aml_data, cpu);
+
+		if (unlikely(!data) ||
+		    !data->critical_start || atomic_read(&data->disabled))
+			return;
+
+		atomic_inc(&data->disabled);
+
+		latency = ftrace_now(cpu) - data->preempt_timestamp;
+
+		trace_stop_critical_timing(latency, (void *)CALLER_ADDR0, (void *)ip, (void *)parent_ip);
+		if (aml_irqsoff_en > 1 || latency > aml_irqsoff_stack_thresh)
+			trace_dump_stack(5);
+
+		data->critical_start = 0;
+		atomic_dec(&data->disabled);
+		return;
+	}
+#endif
 
 	data = per_cpu_ptr(tr->array_buffer.data, cpu);
 
@@ -734,8 +794,155 @@ static struct tracer preemptirqsoff_tracer __read_mostly =
 };
 #endif
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+static int test_sleepms;
+module_param(test_sleepms, int, 0644);
+
+static int test_cnt = 1000;
+module_param(test_cnt, int, 0644);
+
+static int test_mask = 0xff;
+module_param(test_mask, int, 0644);
+
+void irqsoff_test_preempt(void)
+{
+	int i;
+
+	if (!(test_mask & 0x1))
+		return;
+
+	trace_printk("\n");
+
+	for (i = 0; i < test_cnt; i++) {
+		preempt_disable();
+		preempt_enable();
+	}
+
+	usleep_range(1000, 1000);
+}
+
+void irqsoff_test_local_irq(void)
+{
+	int i;
+	unsigned long flags;
+
+	if (!(test_mask & 0x2))
+		return;
+
+	trace_printk("\n");
+
+	for (i = 0; i < test_cnt; i++) {
+		local_irq_save(flags);
+		local_irq_restore(flags);
+	}
+
+	usleep_range(1000, 1000);
+}
+
+void irqsoff_test_preempt_local_irq(void)
+{
+	int i;
+	unsigned long flags;
+
+	if (!(test_mask & 0x4))
+		return;
+
+	trace_printk("\n");
+
+	for (i = 0; i < test_cnt; i++) {
+		preempt_disable();
+		local_irq_save(flags);
+		preempt_enable();
+		local_irq_restore(flags);
+	}
+
+	usleep_range(1000, 1000);
+}
+
+void irqsoff_test_preempt_notrace(void)
+{
+	int i;
+
+	if (!(test_mask & 0x8))
+		return;
+
+	trace_printk("\n");
+
+	for (i = 0; i < test_cnt; i++) {
+		preempt_disable_notrace();
+		preempt_enable_notrace();
+	}
+
+	usleep_range(1000, 1000);
+}
+
+
+void irqsoff_test_raw_local_irq(void)
+{
+	int i;
+	unsigned long flags;
+
+	if (!(test_mask & 0x10))
+		return;
+
+	trace_printk("\n");
+
+	for (i = 0; i < test_cnt; i++) {
+		raw_local_irq_save(flags);
+		raw_local_irq_restore(flags);
+	}
+
+	usleep_range(1000, 1000);
+}
+
+void irqsoff_test_raw_spin_lock(void)
+{
+	int i;
+	unsigned long flags;
+	raw_spinlock_t lock;
+
+	if (!(test_mask & 0x20))
+		return;
+
+	raw_spin_lock_init(&lock);
+
+	trace_printk("\n");
+
+	for (i = 0; i < test_cnt; i++) {
+		raw_spin_lock_irqsave(&lock, flags);
+		raw_spin_unlock_irqrestore(&lock, flags);
+	}
+
+	usleep_range(1000, 1000);
+}
+
+
+int irqsoff_test_thread(void *data)
+{
+	while (1) {
+		if (!test_sleepms) {
+			msleep(1000);
+			continue;
+		}
+
+		irqsoff_test_preempt();
+		irqsoff_test_local_irq();
+		irqsoff_test_preempt_local_irq();
+		irqsoff_test_preempt_notrace();
+		irqsoff_test_raw_local_irq();
+		irqsoff_test_raw_spin_lock();
+
+		msleep(test_sleepms);
+	}
+}
+#endif
+
 __init static int init_irqsoff_tracer(void)
 {
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	int cpu;
+#endif
+
 #ifdef CONFIG_IRQSOFF_TRACER
 	register_tracer(&irqsoff_tracer);
 #endif
@@ -746,7 +953,51 @@ __init static int init_irqsoff_tracer(void)
 	register_tracer(&preemptirqsoff_tracer);
 #endif
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+	aml_data = alloc_percpu(struct trace_array_cpu);
+
+	for_each_online_cpu(cpu) {
+		struct trace_array_cpu *data = per_cpu_ptr(aml_data, cpu);
+
+//		pr_emerg("cpu:%d data=%px\n", cpu, data);
+		memset(data, 0, sizeof(*data));
+	}
+
+	kthread_run(irqsoff_test_thread, NULL, "irqsoff_test_thread");
+#endif
+
 	return 0;
 }
 core_initcall(init_irqsoff_tracer);
+
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+static int aml_irqsoff_en_set(const char *buffer, const struct kernel_param *kp)
+{
+	int value, ret;
+
+	ret = kstrtoint(buffer, 0, &value);
+	if (ret)
+		return -1;
+
+//	pr_emerg("aml_irqsoff_en_set: value=%d\n", value);
+
+	if (value) {
+		aml_irqsoff_en = value;
+		trace_type = TRACER_IRQS_OFF | TRACER_PREEMPT_OFF;
+		tracer_enabled = 1;
+	} else {
+		aml_irqsoff_en = 0;
+		trace_type = 0;
+		tracer_enabled = 0;
+	}
+
+	return 0;
+}
+
+static const struct kernel_param_ops aml_irqsoff_en_ops = {
+	.set	= aml_irqsoff_en_set,
+};
+
+module_param_cb(aml_irqsoff_en, &aml_irqsoff_en_ops, NULL, 0644);
+#endif
 #endif /* IRQSOFF_TRACER || PREEMPTOFF_TRACER */

@@ -11,6 +11,48 @@
 #include <linux/string.h>
 #include <asm/sections.h>
 
+#ifdef CONFIG_AMLOGIC_PREEMPT_RT
+TRACE_EVENT(start_critical_timing,
+        TP_PROTO(void *pc1, void *pc2),
+
+        TP_ARGS(pc1, pc2),
+
+        TP_STRUCT__entry(
+                __field(void *, pc1)
+                __field(void *, pc2)
+        ),
+
+        TP_fast_assign(
+                __entry->pc1 = pc1;
+                __entry->pc2 = pc2;
+        ),
+
+        TP_printk("off: %pS<-%pS", __entry->pc1, __entry->pc2)
+);
+
+TRACE_EVENT(stop_critical_timing,
+        TP_PROTO(unsigned long long latency, void *pc1, void *pc2, void *pc3),
+
+        TP_ARGS(latency, pc1, pc2, pc3),
+
+        TP_STRUCT__entry(
+                __field(unsigned long long, latency)
+                __field(void *, pc1)
+                __field(void *, pc2)
+                __field(void *, pc3)
+        ),
+
+        TP_fast_assign(
+                __entry->latency = latency;
+                __entry->pc1 = pc1;
+                __entry->pc2 = pc2;
+                __entry->pc3 = pc3;
+        ),
+
+        TP_printk("on: latency=%lld %pS<-%pS-<%pS", __entry->latency, __entry->pc1, __entry->pc2, __entry->pc3)
+);
+#endif
+
 DECLARE_EVENT_CLASS(preemptirq_template,
 
 	TP_PROTO(unsigned long ip, unsigned long parent_ip),
