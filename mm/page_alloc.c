@@ -3847,9 +3847,11 @@ static inline unsigned int gfp_to_alloc_flags_cma(gfp_t gfp_mask,
 	 * If cma_redirect_restricted is true, set ALLOC_CMA only for
 	 * movable allocations that have __GFP_CMA.
 	 */
+#ifndef CONFIG_AMLOGIC_PREEMPT_RT
 	if ((!cma_redirect_restricted() || gfp_mask & __GFP_CMA) &&
 	    gfp_migratetype(gfp_mask) == MIGRATE_MOVABLE)
 		alloc_flags |= ALLOC_CMA;
+#endif
 #endif
 	return alloc_flags;
 }
