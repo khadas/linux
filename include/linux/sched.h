@@ -1681,6 +1681,10 @@ struct task_struct {
 	unsigned long long sched_last_tick_time;
 #endif
 
+#ifdef CONFIG_PREEMPT_RT
+	ktime_t		hrtimer_softexpires;
+#endif
+
 	/* CPU-specific state of this task: */
 	struct thread_struct		thread;
 

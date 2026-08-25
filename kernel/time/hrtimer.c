@@ -2235,14 +2235,48 @@ out:
 EXPORT_SYMBOL(check_urgent_timer);
 #endif
 
+#ifdef CONFIG_PREEMPT_RT
+static int hrtimer_latency_ns=6000;
+static int hrtimer_latency_valid_prio = 50;
+module_param(hrtimer_latency_ns, int, 0644);
+module_param(hrtimer_latency_valid_prio, int, 0644);
+#endif
+
 static int __sched do_nanosleep(struct hrtimer_sleeper *t, enum hrtimer_mode mode)
 {
 	struct restart_block *restart;
+
+#ifdef CONFIG_PREEMPT_RT
+	ktime_t softexpires, delta;
+
+	if (hrtimer_latency_ns && (current->prio <= hrtimer_latency_valid_prio) &&
+	   (current->hrtimer_softexpires == 0)) {
+		softexpires = hrtimer_get_softexpires(&t->timer);
+
+		if (mode & HRTIMER_MODE_REL)
+			current->hrtimer_softexpires = ktime_add_safe(softexpires, t->timer.base->get_time());
+		else
+			current->hrtimer_softexpires = softexpires;
+
+		delta = current->hrtimer_softexpires - t->timer.base->get_time();
+		if (delta <= hrtimer_latency_ns) {
+			while (t->timer.base->get_time() < current->hrtimer_softexpires)
+				;
+			current->hrtimer_softexpires = 0;
+
+			return 0;
+		}
+
+		softexpires -= hrtimer_latency_ns;
+		hrtimer_set_expires_range_ns(&t->timer, softexpires, 0);
+	}
+#endif
 
 #ifdef CONFIG_AMLOGIC_PREEMPT_RT
 	if (current->prio <= urgent_timer_prio)
 		update_urgent_timer(t, mode);
 #endif
+
 	do {
 		set_current_state(TASK_INTERRUPTIBLE|TASK_FREEZABLE);
 		hrtimer_sleeper_start_expires(t, mode);
@@ -2257,8 +2291,21 @@ static int __sched do_nanosleep(struct hrtimer_sleeper *t, enum hrtimer_mode mod
 
 	__set_current_state(TASK_RUNNING);
 
+#ifdef CONFIG_PREEMPT_RT
+	if (!t->task) {
+		if (current->hrtimer_softexpires) {
+			while (t->timer.base->get_time() < current->hrtimer_softexpires)
+				;
+
+			current->hrtimer_softexpires = 0;
+		}
+
+		return 0;
+	}
+#else
 	if (!t->task)
 		return 0;
+#endif
 
 	restart = &current->restart_block;
 	if (restart->nanosleep.type != TT_NONE) {
