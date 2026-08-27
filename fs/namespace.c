@@ -75,6 +75,11 @@ static int __init initramfs_options_setup(char *str)
 
 __setup("initramfs_options=", initramfs_options_setup);
 
+#ifdef CONFIG_PREEMPT_RT
+static bool tracefs_enabled __read_mostly = false;
+core_param(tracefs_enable, tracefs_enabled, bool, 0644);
+#endif
+
 static u64 event;
 static DEFINE_IDA(mnt_id_ida);
 static DEFINE_IDA(mnt_group_ida);
@@ -3517,6 +3522,11 @@ static int do_new_mount(struct path *path, const char *fstype, int sb_flags,
 
 	if (!fstype)
 		return -EINVAL;
+
+#ifdef CONFIG_PREEMPT_RT
+	if (strcmp(fstype, "tracefs") == 0 && !tracefs_enabled)
+		return -ENODEV;
+#endif
 
 	type = get_fs_type(fstype);
 	if (!type)
