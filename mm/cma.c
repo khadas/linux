@@ -467,6 +467,11 @@ static void cma_debug_show_areas(struct cma *cma)
 	spin_unlock_irq(&cma->lock);
 }
 
+#ifdef CONFIG_AMLOGIC_CMA
+extern int aml_cma_guard_check;
+extern void aml_cma_alloc_write(struct page *page);
+#endif
+
 struct page *__cma_alloc(struct cma *cma, unsigned long count,
 				unsigned int align, gfp_t gfp)
 {
@@ -497,7 +502,13 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
 	if (WARN_ON_ONCE((gfp & GFP_KERNEL) == 0 ||
 		(gfp & ~(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY)) != 0))
 		return page;
-
+#ifdef CONFIG_AMLOGIC_CMA
+	unsigned long aml_align;
+	if (aml_cma_guard_check) {
+		aml_align = 1 << align;
+		count += aml_align + 1;
+	}
+#endif
 	trace_android_vh_cma_alloc_bypass(cma, count, align, gfp,
 				&page, &bypass);
 	trace_android_vh_cma_alloc_start(cma);
@@ -680,8 +691,20 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
 #ifdef CONFIG_AMLOGIC_CMA
 	aml_cma_alloc_post_hook(&dummy, count, page, tick, ret);
 #endif
-
+#ifdef CONFIG_AMLOGIC_CMA
+	if (aml_cma_guard_check) {
+		if (!page)
+			return page;
+		aml_cma_alloc_write(page);
+		aml_cma_alloc_write(page + count - 1);
+		set_page_private(page + aml_align -1, aml_align);
+		return page + aml_align;
+	} else {
+		return page;
+	}
+#else
 	return page;
+#endif
 }
 EXPORT_SYMBOL_GPL(__cma_alloc);
 
@@ -775,12 +798,23 @@ bool cma_release(struct cma *cma, const struct page *pages,
 
 	if (cma->gcma)
 		gcma_free_range(pfn, pfn + count - 1);
-	else
-	#ifdef CONFIG_AMLOGIC_CMA
+	else {
+#ifdef CONFIG_AMLOGIC_CMA
+		unsigned long aml_align = 0;
+		if (aml_cma_guard_check)
+			aml_align = page_private(pfn_to_page(pfn) - 1);
 		aml_cma_free(pfn, count, 1);
-	#else
+		if (aml_cma_guard_check) {
+			pfn -= aml_align;
+			count += aml_align + 1;
+		}
+#else
 		free_contig_range(pfn, count);
-	#endif
+#endif
+	}
+
+
+
 	cma_clear_bitmap(cma, pfn, count);
 	cma_sysfs_account_release_pages(cma, count);
 	trace_cma_release(cma->name, pfn, pages, count);
