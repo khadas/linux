@@ -1412,60 +1412,16 @@ static int tcpm_pd_send_sink_caps(struct tcpm_port *port)
 
 static int tcpm_pd_send_sink_cap_ext(struct tcpm_port *port)
 {
-	u16 operating_snk_watt = port->operating_snk_mw / 1000;
-	struct sink_caps_ext_data *data = &port->sink_caps_ext;
-	struct pd_identifier *pd_ident = &port->pd_ident;
-	struct sink_caps_ext_msg skedb = {0};
-	struct pd_message msg;
-	u8 data_obj_cnt;
-
-	if (!port->self_powered)
-		data->spr_op_pdp = operating_snk_watt;
-
 	/*
-	 * SPR Sink Minimum PDP indicates the minimum power required to operate
-	 * a sink device in its lowest level of functionality without requiring
-	 * power from the battery. We can use the operating_snk_watt value to
-	 * populate it, as operating_snk_watt indicates device's min operating
-	 * power.
+	 * NOTE: The porting of the PD3.1 Sink Caps Extended message is incomplete. pd.h is missing
+	 * definitions such as struct sink_caps_ext_msg, SKEDB_VER_1_0, PD_EXT_SINK_CAP_EXT,
+	 * PD_EXT_HDR_LE, and count_chunked_data_objs, so this feature is temporarily disabled.
+	 * The caller (PD_MSG_EXT_SINK_CAP_EXT) will reply with NOT_SUPP upon receiving
+	 * -EOPNOTSUPP. This is a standard response permitted by the specification and does not affect
+	 * Type-C power delivery negotiation (unrelated to the 100W cold boot fix).
+	 * To enable this feature: sync the relevant definitions in include/linux/usb/pd.h from Linux 6.14+.
 	 */
-	data->spr_min_pdp = operating_snk_watt;
-
-	if (data->spr_op_pdp < data->spr_min_pdp ||
-	    data->spr_max_pdp < data->spr_op_pdp) {
-		tcpm_log(port,
-			 "Invalid PDP values, Min PDP:%u, Op PDP:%u, Max PDP:%u",
-			 data->spr_min_pdp, data->spr_op_pdp, data->spr_max_pdp);
-		return -EOPNOTSUPP;
-	}
-
-	memset(&msg, 0, sizeof(msg));
-	skedb.vid = cpu_to_le16(pd_ident->vid);
-	skedb.pid = cpu_to_le16(pd_ident->pid);
-	skedb.xid = cpu_to_le32(pd_ident->xid);
-	skedb.skedb_ver = SKEDB_VER_1_0;
-	skedb.load_step = data->load_step;
-	skedb.load_char = cpu_to_le16(data->load_char);
-	skedb.compliance = data->compliance;
-	skedb.modes = data->modes;
-	skedb.spr_min_pdp = data->spr_min_pdp;
-	skedb.spr_op_pdp = data->spr_op_pdp;
-	skedb.spr_max_pdp = data->spr_max_pdp;
-	memcpy(msg.ext_msg.data, &skedb, sizeof(skedb));
-	msg.ext_msg.header = PD_EXT_HDR_LE(sizeof(skedb),
-					   0, /* Denotes if request chunk */
-					   0, /* Chunk Number */
-					   1  /* Chunked */);
-
-	data_obj_cnt = count_chunked_data_objs(sizeof(skedb));
-	msg.header = cpu_to_le16(PD_HEADER(PD_EXT_SINK_CAP_EXT,
-					   port->pwr_role,
-					   port->data_role,
-					   port->negotiated_rev,
-					   port->message_id,
-					   data_obj_cnt,
-					   1 /* Denotes if ext header */));
-	return tcpm_pd_transmit(port, TCPC_TX_SOP, &msg);
+	return -EOPNOTSUPP;
 }
 
 static void mod_tcpm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
@@ -5356,9 +5312,9 @@ static void run_state_machine(struct tcpm_port *port)
 		 * according to the specification.
 		 */
 		if (tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP))
-			tcpm_set_state_cond(port, hard_reset_state(port), 0);
+			tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT, 0);
 		else
-			tcpm_set_state(port, hard_reset_state(port),
+			tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
 				       port->timings.sink_wait_cap_time);
 		break;
 	case SNK_NEGOTIATE_CAPABILITIES:
@@ -5658,10 +5614,10 @@ static void run_state_machine(struct tcpm_port *port)
 			usb_power_delivery_unregister_capabilities(port->partner_source_caps);
 			port->partner_source_caps = NULL;
 			if (tcpm_pd_send_control(port, PD_CTRL_SOFT_RESET, TCPC_TX_SOP))
-				tcpm_set_state_cond(port, hard_reset_state(port), 0);
+				tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT, 0);
 			else
-				tcpm_set_state_cond(port, hard_reset_state(port),
-						    PD_T_SENDER_RESPONSE);
+				tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
+					       PD_T_SENDER_RESPONSE);
 		}
 		break;
 
