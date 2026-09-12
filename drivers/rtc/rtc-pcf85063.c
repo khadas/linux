@@ -68,9 +68,64 @@ struct pcf85063_config {
 struct pcf85063 {
 	struct rtc_device	*rtc;
 	struct regmap		*regmap;
+	bool			disable_clkout_suspend;
+	u8			clkout_ctrl2;
+	bool			clkout_ctrl2_valid;
 #ifdef CONFIG_COMMON_CLK
 	struct clk_hw		clkout_hw;
 #endif
+};
+
+static int pcf85063_clkout_suspend(struct device *dev)
+{
+	struct pcf85063 *pcf85063 = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+	if (!pcf85063->disable_clkout_suspend)
+		return 0;
+
+	ret = regmap_read(pcf85063->regmap, PCF85063_REG_CTRL2, &val);
+	if (ret < 0)
+		return ret;
+
+	pcf85063->clkout_ctrl2 = val & PCF85063_REG_CLKO_F_MASK;
+	pcf85063->clkout_ctrl2_valid = true;
+	return regmap_update_bits(pcf85063->regmap, PCF85063_REG_CTRL2,
+				  PCF85063_REG_CLKO_F_MASK,
+				  PCF85063_REG_CLKO_F_OFF);
+}
+
+static int pcf85063_clkout_resume(struct device *dev)
+{
+	struct pcf85063 *pcf85063 = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pcf85063->disable_clkout_suspend || !pcf85063->clkout_ctrl2_valid)
+		return 0;
+
+	ret = regmap_update_bits(pcf85063->regmap, PCF85063_REG_CTRL2,
+				 PCF85063_REG_CLKO_F_MASK,
+				 pcf85063->clkout_ctrl2);
+	if (!ret)
+		pcf85063->clkout_ctrl2_valid = false;
+
+	return ret;
+}
+
+static void pcf85063_shutdown(struct i2c_client *client)
+{
+	struct pcf85063 *pcf85063 = i2c_get_clientdata(client);
+
+	if (!pcf85063 || !pcf85063->disable_clkout_suspend)
+		return;
+
+	regmap_update_bits(pcf85063->regmap, PCF85063_REG_CTRL2,
+			   PCF85063_REG_CLKO_F_MASK, PCF85063_REG_CLKO_F_OFF);
+}
+
+static const struct dev_pm_ops pcf85063_pm_ops = {
+	.suspend = pcf85063_clkout_suspend,
+	.resume = pcf85063_clkout_resume,
 };
 
 static int pcf85063_rtc_read_time(struct device *dev, struct rtc_time *tm)
@@ -589,6 +644,8 @@ static int pcf85063_probe(struct i2c_client *client)
 		return PTR_ERR(pcf85063->regmap);
 
 	i2c_set_clientdata(client, pcf85063);
+	pcf85063->disable_clkout_suspend = of_property_read_bool(
+		client->dev.of_node, "nxp,disable-clkout-on-suspend");
 
 	err = regmap_read(pcf85063->regmap, PCF85063_REG_SC, &tmp);
 	if (err) {
@@ -621,6 +678,16 @@ static int pcf85063_probe(struct i2c_client *client)
 	if (err < 0)
 		dev_warn(&client->dev, "failed to set xtal load capacitance: %d",
 			 err);
+
+	/* The RTC registers survive poweroff on the backup battery. */
+	if (pcf85063->disable_clkout_suspend) {
+		err = regmap_update_bits(pcf85063->regmap, PCF85063_REG_CTRL2,
+					 PCF85063_REG_CLKO_F_MASK,
+					 PCF85063_REG_CLKO_F_32768HZ);
+		if (err < 0)
+			dev_warn(&client->dev,
+				 "failed to restore default CLKOUT: %d\n", err);
+	}
 
 	pcf85063->rtc->ops = &pcf85063_rtc_ops;
 	pcf85063->rtc->range_min = RTC_TIMESTAMP_BEGIN_2000;
@@ -689,8 +756,10 @@ static struct i2c_driver pcf85063_driver = {
 	.driver		= {
 		.name	= "rtc-pcf85063",
 		.of_match_table = of_match_ptr(pcf85063_of_match),
+		.pm	= &pcf85063_pm_ops,
 	},
 	.probe		= pcf85063_probe,
+	.shutdown	= pcf85063_shutdown,
 	.id_table	= pcf85063_ids,
 };
 

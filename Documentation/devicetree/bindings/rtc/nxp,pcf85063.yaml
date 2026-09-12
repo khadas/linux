@@ -27,6 +27,10 @@ properties:
   clock-output-names:
     maxItems: 1
 
+  nxp,disable-clkout-on-suspend:
+    type: boolean
+    description: Disable the square-wave output during suspend and shutdown.
+
   interrupts:
     maxItems: 1
 
