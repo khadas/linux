@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 
 /*
@@ -709,14 +710,28 @@ static int pcf85063_probe(struct i2c_client *client)
 		if (err) {
 			dev_warn(&pcf85063->rtc->dev,
 				 "unable to request IRQ, alarms disabled\n");
-		} else {
-			set_bit(RTC_FEATURE_ALARM, pcf85063->rtc->features);
-			device_init_wakeup(&client->dev, true);
-			err = dev_pm_set_wake_irq(&client->dev, client->irq);
-			if (err)
-				dev_err(&pcf85063->rtc->dev,
-					"failed to enable irq wake\n");
+			client->irq = 0;
 		}
+	}
+
+	/*
+	 * Some boards route the RTC INT pin to an always-on controller instead
+	 * of a Linux IRQ.  The controller can still use the RTC alarm to wake
+	 * the system, so expose the standard RTC alarm interface when the DT
+	 * explicitly describes that wakeup path.
+	 */
+	if (config->has_alarms &&
+	    (client->irq > 0 ||
+	     device_property_read_bool(&client->dev, "wakeup-source"))) {
+		device_init_wakeup(&client->dev, true);
+		set_bit(RTC_FEATURE_ALARM, pcf85063->rtc->features);
+	}
+
+	if (config->has_alarms && client->irq > 0) {
+		err = dev_pm_set_wake_irq(&client->dev, client->irq);
+		if (err)
+			dev_err(&pcf85063->rtc->dev,
+				"failed to enable irq wake\n");
 	}
 
 	nvmem_cfg.priv = pcf85063->regmap;
