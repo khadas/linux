@@ -20,6 +20,8 @@
 #define DP_HEADER(_dp, ver, cmd)	(VDO((_dp)->alt->svid, 1, ver, cmd)	\
 					 | VDO_OPOS(USB_TYPEC_DP_MODE))
 
+#define DP_HPD_CHECK_DELAY_MS	1000
+
 enum {
 	DP_CONF_USB,
 	DP_CONF_DFP_D,
@@ -63,6 +65,8 @@ struct dp_altmode {
 	struct typec_displayport_data data_prime;
 
 	enum dp_state state;
+	bool configured;
+	bool hpd_checked;
 	bool hpd;
 	bool pending_hpd;
 	u32 irq_hpd_count;
@@ -75,6 +79,7 @@ struct dp_altmode {
 
 	struct mutex lock; /* device lock */
 	struct work_struct work;
+	struct delayed_work hpd_work;
 	struct typec_altmode *alt;
 	const struct typec_altmode *port;
 	struct fwnode_handle *connector_fwnode;
@@ -234,6 +239,8 @@ static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
 	if (svdm_version < 0)
 		return svdm_version;
 
+	cancel_delayed_work(&dp->hpd_work);
+	dp->configured = false;
 	header = DP_HEADER(dp, svdm_version, DP_CMD_CONFIGURE);
 	ret = typec_altmode_notify(dp->alt, TYPEC_STATE_SAFE, &dp->data);
 	if (ret) {
@@ -257,17 +264,48 @@ static int dp_altmode_configure_vdm_cable(struct dp_altmode *dp, u32 conf)
 	if (svdm_version < 0)
 		return svdm_version;
 
+	cancel_delayed_work(&dp->hpd_work);
+	dp->configured = false;
 	header = DP_HEADER(dp, svdm_version, DP_CMD_CONFIGURE);
 
 	return typec_cable_altmode_vdm(dp->plug_prime, TYPEC_PLUG_SOP_P, header, &conf, 2);
 }
 
+static int dp_altmode_status_update_vdm(struct dp_altmode *dp)
+{
+	int svdm_version = typec_altmode_get_svdm_version(dp->alt);
+	u32 vdo = DP_STATUS_CON_DFP_D;
+	u32 header;
+
+	if (svdm_version < 0)
+		return svdm_version;
+
+	if (dp->configured)
+		vdo |= DP_STATUS_ENABLED;
+	header = DP_HEADER(dp, svdm_version, DP_CMD_STATUS_UPDATE);
+	return typec_altmode_vdm(dp->alt, header, &vdo, 2);
+}
+
+static void dp_altmode_hpd_work(struct work_struct *work)
+{
+	struct dp_altmode *dp = container_of(to_delayed_work(work),
+					   struct dp_altmode, hpd_work);
+	int ret;
+
+	mutex_lock(&dp->lock);
+	if (dp->alt->active && dp->configured && !dp->hpd && !dp->hpd_checked &&
+	    dp->state == DP_STATE_IDLE) {
+		dp->hpd_checked = true;
+		ret = dp_altmode_status_update_vdm(dp);
+		if (ret)
+			dev_warn(&dp->alt->dev, "unable to recheck HPD (%d)\n", ret);
+	}
+	mutex_unlock(&dp->lock);
+}
+
 static void dp_altmode_work(struct work_struct *work)
 {
 	struct dp_altmode *dp = container_of(work, struct dp_altmode, work);
-	int svdm_version;
-	u32 header;
-	u32 vdo;
 	int ret;
 
 	mutex_lock(&dp->lock);
@@ -292,12 +330,7 @@ static void dp_altmode_work(struct work_struct *work)
 		}
 		break;
 	case DP_STATE_UPDATE:
-		svdm_version = typec_altmode_get_svdm_version(dp->alt);
-		if (svdm_version < 0)
-			break;
-		header = DP_HEADER(dp, svdm_version, DP_CMD_STATUS_UPDATE);
-		vdo = 1;
-		ret = typec_altmode_vdm(dp->alt, header, &vdo, 2);
+		ret = dp_altmode_status_update_vdm(dp);
 		if (ret)
 			dev_err(&dp->alt->dev,
 				"unable to send Status Update command (%d)\n",
@@ -320,6 +353,8 @@ static void dp_altmode_work(struct work_struct *work)
 		}
 		break;
 	case DP_STATE_EXIT:
+		cancel_delayed_work(&dp->hpd_work);
+		dp->configured = false;
 		if (typec_altmode_exit(dp->alt))
 			dev_err(&dp->alt->dev, "Exit Mode Failed!\n");
 		break;
@@ -389,9 +424,12 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 		switch (cmd) {
 		case CMD_ENTER_MODE:
 			typec_altmode_update_active(alt, true);
+			dp->hpd_checked = false;
 			dp->state = DP_STATE_UPDATE;
 			break;
 		case CMD_EXIT_MODE:
+			cancel_delayed_work(&dp->hpd_work);
+			dp->configured = false;
 			typec_altmode_update_active(alt, false);
 			dp->data.status = 0;
 			dp->data.conf = 0;
@@ -405,11 +443,24 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 				dp->state = DP_STATE_EXIT_PRIME;
 			break;
 		case DP_CMD_STATUS_UPDATE:
+			if (count < 2) {
+				ret = -EINVAL;
+				break;
+			}
 			dp->data.status = *vdo;
 			ret = dp_altmode_status_update(dp);
+			if (!ret && dp->configured && dp->state == DP_STATE_IDLE)
+				ret = dp_altmode_notify(dp);
 			break;
 		case DP_CMD_CONFIGURE:
 			ret = dp_altmode_configured(dp);
+			dp->configured = !ret && DP_CONF_GET_PIN_ASSIGN(dp->data.conf) &&
+					 DP_CONF_CURRENTLY(dp->data.conf) != DP_CONF_USB;
+			/* Check for a missed initial HPD Attention once per mode entry. */
+			if (dp->configured && !dp->hpd && !dp->hpd_checked &&
+			    DP_CONF_CURRENTLY(dp->data.conf) == DP_CONF_UFP_D)
+				mod_delayed_work(system_wq, &dp->hpd_work,
+						 msecs_to_jiffies(DP_HPD_CHECK_DELAY_MS));
 			break;
 		default:
 			break;
@@ -418,7 +469,9 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 	case CMDT_RSP_NAK:
 		switch (cmd) {
 		case DP_CMD_STATUS_UPDATE:
-			dp->state = DP_STATE_EXIT;
+			/* A rejected optional HPD check must not tear down DP mode. */
+			if (!dp->configured)
+				dp->state = DP_STATE_EXIT;
 			break;
 		case DP_CMD_CONFIGURE:
 			dp->data.conf = 0;
@@ -516,7 +569,12 @@ static int dp_altmode_activate(struct typec_altmode *alt, int activate)
 		}
 		return typec_altmode_enter(alt, NULL);
 	} else {
-		return typec_altmode_exit(alt);
+		mutex_lock(&dp->lock);
+		cancel_delayed_work(&dp->hpd_work);
+		dp->configured = false;
+		ret = typec_altmode_exit(alt);
+		mutex_unlock(&dp->lock);
+		return ret;
 	}
 }
 
@@ -781,6 +839,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
 	}
 
 	INIT_WORK(&dp->work, dp_altmode_work);
+	INIT_DELAYED_WORK(&dp->hpd_work, dp_altmode_hpd_work);
 	mutex_init(&dp->lock);
 	dp->port = port;
 	dp->alt = alt;
@@ -818,6 +877,7 @@ void dp_altmode_remove(struct typec_altmode *alt)
 {
 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
 
+	cancel_delayed_work_sync(&dp->hpd_work);
 	cancel_work_sync(&dp->work);
 	typec_altmode_put_plug(dp->plug_prime);
 
