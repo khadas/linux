@@ -7475,9 +7475,9 @@ static void tcpm_fw_get_sink_caps_ext(struct tcpm_port *port,
 	 * is determined when populating Sink Caps Extended Data Block.
 	 */
 	if (port->self_powered) {
-		fwnode_property_read_u32(fwnode, "charging-adapter-pdp-milliwatt",
-					 &val);
-		caps->spr_op_pdp = (u8)(val / 1000);
+		if (!fwnode_property_read_u32(fwnode, "charging-adapter-pdp-milliwatt",
+					      &val))
+			caps->spr_op_pdp = (u8)(val / 1000);
 		caps->modes |= SINK_MODE_BATT;
 	}
 
