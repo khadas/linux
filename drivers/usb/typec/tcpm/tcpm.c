@@ -427,6 +427,8 @@ struct tcpm_port {
 	bool vbus_vsafe0v;
 
 	bool vbus_never_low;
+	/* The source may retain a contract across controller initialization. */
+	bool potential_boot_contract;
 	bool vbus_source;
 	bool vbus_charge;
 
@@ -3810,7 +3812,7 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		 port->attached);
 
 	if (port->attached) {
-		enum pd_ctrl_msg_type type = pd_header_type_le(msg->header);
+		unsigned int type = pd_header_type_le(msg->header);
 		unsigned int msgid = pd_header_msgid_le(msg->header);
 
 		/*
@@ -3845,9 +3847,28 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		}
 
 		/*
-		 * If both ends believe to be DFP/host, we have a data role
-		 * mismatch.
+		 * A source can retain its UFP role across our reboot while we
+		 * initialize as a sink/UFP. Restore DFP from the first source
+		 * capabilities without dropping the board's input supply.
+		 * Never infer roles after a detach, hard reset or PD negotiation.
 		 */
+		if (port->potential_boot_contract && rx_sop_type == TCPC_TX_SOP &&
+		    cnt && type == PD_DATA_SOURCE_CAP &&
+		    !(le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR) &&
+		    (port->state == SNK_WAIT_CAPABILITIES ||
+		     port->state == SNK_WAIT_CAPABILITIES_TIMEOUT)) {
+			port->potential_boot_contract = false;
+			if (!port->pd_capable && !port->explicit_contract &&
+			    port->pwr_role == TYPEC_SINK &&
+			    port->data_role == TYPEC_DEVICE &&
+			    (le16_to_cpu(msg->header) & PD_HEADER_PWR_ROLE) &&
+			    !(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) &&
+			    !tcpm_set_roles(port, true, TYPEC_STATE_USB,
+					    TYPEC_SINK, TYPEC_HOST))
+				tcpm_log(port, "Restored sink data role to host after boot");
+		}
+
+		/* If both ends have the same data role, enter error recovery. */
 		if (!!(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) ==
 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
 			tcpm_log(port,
@@ -5469,6 +5490,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
+		port->potential_boot_contract = false;
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -5999,6 +6021,9 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
 	port->cc1 = cc1;
 	port->cc2 = cc2;
 
+	if (tcpm_port_is_disconnected(port))
+		port->potential_boot_contract = false;
+
 	tcpm_log_force(port,
 		       "CC1: %u -> %u, CC2: %u -> %u [state %s, polarity %d, %s]",
 		       old_cc1, cc1, old_cc2, cc2, tcpm_states[port->state],
@@ -6292,6 +6317,7 @@ static void _tcpm_pd_vbus_off(struct tcpm_port *port)
 	tcpm_log_force(port, "VBUS off");
 	port->vbus_present = false;
 	port->vbus_never_low = false;
+	port->potential_boot_contract = false;
 	switch (port->state) {
 	case SNK_HARD_RESET_SINK_OFF:
 		tcpm_set_state(port, SNK_HARD_RESET_WAIT_VBUS, 0);
@@ -7045,6 +7071,7 @@ swap_unlock:
 static void tcpm_init(struct tcpm_port *port)
 {
 	enum typec_cc_status cc1, cc2;
+	int vbus;
 
 	port->tcpc->init(port->tcpc);
 
@@ -7055,7 +7082,9 @@ static void tcpm_init(struct tcpm_port *port)
 	 * Should possibly wait for VBUS to settle if it was enabled locally
 	 * since tcpm_reset_port() will disable VBUS.
 	 */
-	port->vbus_present = port->tcpc->get_vbus(port->tcpc);
+	vbus = port->tcpc->get_vbus(port->tcpc);
+	port->vbus_present = vbus;
+	port->potential_boot_contract = false;
 	if (port->vbus_present)
 		port->vbus_never_low = true;
 
@@ -7079,8 +7108,12 @@ static void tcpm_init(struct tcpm_port *port)
 
 	tcpm_set_state(port, tcpm_default_state(port), 0);
 
-	if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0)
+	if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0) {
 		_tcpm_cc_change(port, cc1, cc2);
+		/* Only consider a retained sink connection after successful reads. */
+		port->potential_boot_contract = vbus > 0 && tcpm_port_is_sink(port) &&
+			!port->self_powered && port->typec_caps.data == TYPEC_PORT_DRD;
+	}
 
 	/*
 	 * Some adapters need a clean slate at startup, and won't recover
