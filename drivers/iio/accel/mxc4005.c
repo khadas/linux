@@ -6,7 +6,13 @@
  */
 
 #include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/input.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/i2c.h>
 #include <linux/iio/iio.h>
 #include <linux/mod_devicetable.h>
@@ -45,8 +51,23 @@
 
 #define MXC4005_REG_DEVICE_ID		0x0E
 
-/* Datasheet does not specify a reset time, this is a conservative guess */
-#define MXC4005_RESET_TIME_US		2000
+/* Allow the MXC6655 thermal sensor to settle after reset. */
+#define MXC4005_RESET_TIME_US		400000
+
+#define GSENSOR_IOCTL_MAGIC		'a'
+#define GSENSOR_IOCTL_INIT		_IO(GSENSOR_IOCTL_MAGIC, 0x01)
+#define GSENSOR_IOCTL_CLOSE		_IO(GSENSOR_IOCTL_MAGIC, 0x02)
+#define GSENSOR_IOCTL_START		_IO(GSENSOR_IOCTL_MAGIC, 0x03)
+#define GSENSOR_IOCTL_RESET		_IO(GSENSOR_IOCTL_MAGIC, 0x04)
+/* The legacy command encodes 13 bytes but returns three 32-bit integers. */
+#define GSENSOR_IOCTL_GETDATA		_IOR(GSENSOR_IOCTL_MAGIC, 0x08, char[13])
+#define GSENSOR_IOCTL_APP_SET_RATE	_IOW(GSENSOR_IOCTL_MAGIC, 0x10, short)
+#define GSENSOR_IOCTL_GET_CALIBRATION	_IOR(GSENSOR_IOCTL_MAGIC, 0x11, int[3])
+
+#define MXC4005_INPUT_COUNTS_PER_G	16384
+#define MXC4005_POLL_MIN_MS		10
+#define MXC4005_POLL_DEFAULT_MS		30
+#define MXC4005_POLL_MAX_MS		2000
 
 enum mxc4005_axis {
 	AXIS_X,
@@ -62,7 +83,14 @@ enum mxc4005_range {
 
 struct mxc4005_data {
 	struct device *dev;
+	/* Serialize legacy reads, IIO range changes and power management. */
 	struct mutex mutex;
+	struct iio_dev *indio_dev;
+	struct input_dev *input;
+	struct miscdevice misc;
+	bool suspended;
+	bool removed;
+	bool misc_registered;
 	struct regmap *regmap;
 	struct iio_trigger *dready_trig;
 	struct iio_mount_matrix orientation;
@@ -74,6 +102,11 @@ struct mxc4005_data {
 	bool trigger_enabled;
 	unsigned int control;
 	unsigned int int_mask1;
+};
+
+struct mxc4005_file {
+	struct iio_dev *indio_dev;
+	bool started;
 };
 
 /*
@@ -177,6 +210,213 @@ static int mxc4005_read_axis(struct mxc4005_data *data,
 	return be16_to_cpu(reg);
 }
 
+/* Caller holds data->mutex. Return the legacy unit of 16384 counts per g. */
+static int mxc4005_read_accel(struct mxc4005_data *data, int axes[3])
+{
+	__be16 raw[3];
+	unsigned int control, range;
+	int i, ret;
+
+	ret = regmap_read(data->regmap, MXC4005_REG_CONTROL, &control);
+	if (ret)
+		return ret;
+	range = (control & MXC4005_REG_CONTROL_MASK_FSR) >> MXC4005_CONTROL_FSR_SHIFT;
+	if (range >= ARRAY_SIZE(mxc4005_scale_table))
+		return -EINVAL;
+
+	ret = regmap_bulk_read(data->regmap, MXC4005_REG_XOUT_UPPER, raw, sizeof(raw));
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(raw); i++)
+		axes[i] = sign_extend32(be16_to_cpu(raw[i]) >> 4, 11) * (16 << range);
+
+	return 0;
+}
+
+static void mxc4005_input_poll(struct input_dev *input)
+{
+	struct mxc4005_data *data = input_get_drvdata(input);
+	int axes[3];
+	int ret;
+
+	guard(mutex)(&data->mutex);
+	if (data->removed || data->suspended)
+		return;
+	ret = mxc4005_read_accel(data, axes);
+	if (ret) {
+		dev_err_ratelimited(data->dev, "failed to read input axes: %d\n", ret);
+		return;
+	}
+	input_report_abs(input, ABS_X, axes[0]);
+	input_report_abs(input, ABS_Y, axes[1]);
+	input_report_abs(input, ABS_Z, axes[2]);
+	input_sync(input);
+}
+
+static int mxc4005_misc_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct mxc4005_data *data = container_of(misc, struct mxc4005_data, misc);
+	struct mxc4005_file *ctx;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	guard(mutex)(&data->mutex);
+	if (data->removed) {
+		kfree(ctx);
+		return -ENODEV;
+	}
+	/* Keep the private data and input mutex alive until this file is closed. */
+	ctx->indio_dev = iio_device_get(data->indio_dev);
+	input_get_device(data->input);
+	file->private_data = ctx;
+	return 0;
+}
+
+static int mxc4005_misc_release(struct inode *inode, struct file *file)
+{
+	struct mxc4005_file *ctx = file->private_data;
+	struct mxc4005_data *data = iio_priv(ctx->indio_dev);
+
+	input_put_device(data->input);
+	iio_device_put(ctx->indio_dev);
+	kfree(ctx);
+	return 0;
+}
+
+static long mxc4005_misc_ioctl(struct file *file, unsigned int cmd,
+			      unsigned long arg)
+{
+	struct mxc4005_file *ctx = file->private_data;
+	struct mxc4005_data *data = iio_priv(ctx->indio_dev);
+	void __user *argp = (void __user *)arg;
+	int axes[3] = { 0, 0, 0 };
+	short rate = 0;
+	int ret = 0;
+
+	if (cmd == GSENSOR_IOCTL_APP_SET_RATE &&
+	    copy_from_user(&rate, argp, sizeof(rate)))
+		return -EFAULT;
+
+	/* Input core takes input->mutex before calling the polling callback. */
+	mutex_lock(&data->input->mutex);
+	mutex_lock(&data->mutex);
+	if (data->removed) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (cmd == GSENSOR_IOCTL_CLOSE) {
+		ctx->started = false;
+		goto out;
+	}
+	if (data->suspended) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	switch (cmd) {
+	case GSENSOR_IOCTL_START:
+		ctx->started = true;
+		break;
+	case GSENSOR_IOCTL_GETDATA:
+		ret = ctx->started ? mxc4005_read_accel(data, axes) : -EACCES;
+		break;
+	case GSENSOR_IOCTL_APP_SET_RATE:
+		/* Preserve the legacy encoding, limited by the fixed 100 Hz ODR. */
+		rate = clamp_t(short, rate, 5, 200) - 2;
+		input_set_poll_interval(data->input, max_t(int, rate, MXC4005_POLL_MIN_MS));
+		break;
+	case GSENSOR_IOCTL_GET_CALIBRATION:
+		/* No software bias has been applied. */
+		break;
+	case GSENSOR_IOCTL_INIT:
+	case GSENSOR_IOCTL_RESET:
+		/* Legacy no-ops: do not reset the shared IIO device. */
+		break;
+	default:
+		ret = -ENOTTY;
+		break;
+	}
+out:
+	mutex_unlock(&data->mutex);
+	mutex_unlock(&data->input->mutex);
+	if (!ret && (cmd == GSENSOR_IOCTL_GETDATA ||
+		     cmd == GSENSOR_IOCTL_GET_CALIBRATION) &&
+	    copy_to_user(argp, axes, sizeof(axes)))
+		return -EFAULT;
+	return ret;
+}
+
+static const struct file_operations mxc4005_misc_fops = {
+	.owner = THIS_MODULE,
+	.open = mxc4005_misc_open,
+	.release = mxc4005_misc_release,
+	.unlocked_ioctl = mxc4005_misc_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
+	.llseek = noop_llseek,
+};
+
+static void mxc4005_misc_cleanup(void *private)
+{
+	struct mxc4005_data *data = private;
+
+	mutex_lock(&data->mutex);
+	data->removed = true;
+	mutex_unlock(&data->mutex);
+	if (data->misc_registered)
+		misc_deregister(&data->misc);
+}
+
+static int mxc4005_input_init(struct i2c_client *client, struct mxc4005_data *data)
+{
+	struct device *dev = &client->dev;
+	struct input_dev *input;
+	int i, ret;
+
+	input = devm_input_allocate_device(dev);
+	if (!input)
+		return -ENOMEM;
+	data->input = input;
+	input_set_drvdata(input, data);
+	input->name = devm_kasprintf(dev, GFP_KERNEL, "%s_accel", client->name);
+	if (!input->name)
+		return -ENOMEM;
+	input->id.bustype = BUS_I2C;
+	__set_bit(INPUT_PROP_ACCELEROMETER, input->propbit);
+	for (i = ABS_X; i <= ABS_Z; i++) {
+		input_set_abs_params(input, i, -8 * MXC4005_INPUT_COUNTS_PER_G,
+				     8 * MXC4005_INPUT_COUNTS_PER_G - 1, 0, 0);
+		input_abs_set_res(input, i, MXC4005_INPUT_COUNTS_PER_G);
+	}
+	ret = input_setup_polling(input, mxc4005_input_poll);
+	if (ret)
+		return ret;
+	input_set_poll_interval(input, MXC4005_POLL_DEFAULT_MS);
+	input_set_min_poll_interval(input, MXC4005_POLL_MIN_MS);
+	input_set_max_poll_interval(input, MXC4005_POLL_MAX_MS);
+	ret = input_register_device(input);
+	if (ret)
+		return ret;
+
+	/* Stop legacy accesses before the managed input device and regmap go away. */
+	ret = devm_add_action_or_reset(dev, mxc4005_misc_cleanup, data);
+	if (ret)
+		return ret;
+	data->misc.minor = MISC_DYNAMIC_MINOR;
+	data->misc.name = "accel";
+	data->misc.fops = &mxc4005_misc_fops;
+	data->misc.parent = dev;
+	ret = misc_register(&data->misc);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register /dev/accel\n");
+	data->misc_registered = true;
+	return 0;
+}
+
 static int mxc4005_read_scale(struct mxc4005_data *data)
 {
 	unsigned int reg;
@@ -227,6 +467,10 @@ static int mxc4005_read_raw(struct iio_dev *indio_dev,
 	struct mxc4005_data *data = iio_priv(indio_dev);
 	int ret;
 
+	guard(mutex)(&data->mutex);
+	if (data->suspended)
+		return -EBUSY;
+
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 		switch (chan->type) {
@@ -261,6 +505,10 @@ static int mxc4005_write_raw(struct iio_dev *indio_dev,
 			     int val, int val2, long mask)
 {
 	struct mxc4005_data *data = iio_priv(indio_dev);
+
+	guard(mutex)(&data->mutex);
+	if (data->suspended)
+		return -EBUSY;
 
 	switch (mask) {
 	case IIO_CHAN_INFO_SCALE:
@@ -444,6 +692,7 @@ static int mxc4005_probe(struct i2c_client *client)
 	}
 
 	data = iio_priv(indio_dev);
+	data->indio_dev = indio_dev;
 	i2c_set_clientdata(client, indio_dev);
 	data->dev = &client->dev;
 	data->regmap = regmap;
@@ -513,7 +762,11 @@ static int mxc4005_probe(struct i2c_client *client)
 		indio_dev->trig = iio_trigger_get(data->dready_trig);
 	}
 
-	return devm_iio_device_register(&client->dev, indio_dev);
+	ret = devm_iio_device_register(&client->dev, indio_dev);
+	if (ret)
+		return ret;
+
+	return mxc4005_input_init(client, data);
 }
 
 static int mxc4005_suspend(struct device *dev)
@@ -522,10 +775,14 @@ static int mxc4005_suspend(struct device *dev)
 	struct mxc4005_data *data = iio_priv(indio_dev);
 	int ret;
 
+	guard(mutex)(&data->mutex);
+
 	/* Save control to restore it on resume */
 	ret = regmap_read(data->regmap, MXC4005_REG_CONTROL, &data->control);
 	if (ret < 0)
 		dev_err(data->dev, "failed to read reg_control\n");
+	else
+		data->suspended = true;
 
 	return ret;
 }
@@ -535,6 +792,8 @@ static int mxc4005_resume(struct device *dev)
 	struct iio_dev *indio_dev = dev_get_drvdata(dev);
 	struct mxc4005_data *data = iio_priv(indio_dev);
 	int ret;
+
+	guard(mutex)(&data->mutex);
 
 	ret = regmap_write(data->regmap, MXC4005_REG_INT_CLR1,
 			   MXC4005_REG_INT_CLR1_SW_RST);
@@ -563,6 +822,7 @@ static int mxc4005_resume(struct device *dev)
 		return ret;
 	}
 
+	data->suspended = false;
 	return 0;
 }
 

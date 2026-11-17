@@ -616,14 +616,15 @@ config MSA311
 	  called msa311.
 
 config MXC4005
-	tristate "Memsic MXC4005XC 3-Axis Accelerometer Driver"
-	depends on I2C
+	tristate "Memsic MXC4005XC/MXC6655 3-Axis Accelerometer Driver"
+	depends on I2C && INPUT
 	select IIO_BUFFER
 	select IIO_TRIGGERED_BUFFER
 	select REGMAP_I2C
 	help
-	  Say yes here to build support for the Memsic MXC4005XC 3-axis
-	  accelerometer.
+	  Say yes here to build support for the Memsic MXC4005XC/MXC6655
+	  3-axis accelerometer, including IIO, Input events and the legacy
+	  Khadas /dev/accel ioctl interface.
 
 	  To compile this driver as a module, choose M. The module will be
 	  called mxc4005.
