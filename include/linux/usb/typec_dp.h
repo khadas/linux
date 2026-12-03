@@ -128,4 +128,13 @@ enum {
 #define   DP_CONF_CABLE_TYPE_OPTICAL	3
 #define DP_CONF_DPAM_VERSION		BIT(30)
 
+#if IS_REACHABLE(CONFIG_TYPEC_DP_ALTMODE)
+int typec_displayport_request_reconnect(struct fwnode_handle *port);
+#else
+static inline int typec_displayport_request_reconnect(struct fwnode_handle *port)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 #endif /* __USB_TYPEC_DP_H */

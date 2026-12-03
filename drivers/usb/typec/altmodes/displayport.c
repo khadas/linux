@@ -80,6 +80,9 @@ struct dp_altmode {
 	struct mutex lock; /* device lock */
 	struct work_struct work;
 	struct delayed_work hpd_work;
+	struct delayed_work reenter_work;
+	bool reconnect_attempted;
+	bool exit_for_reconnect;
 	struct typec_altmode *alt;
 	const struct typec_altmode *port;
 	struct fwnode_handle *connector_fwnode;
@@ -355,12 +358,16 @@ static void dp_altmode_work(struct work_struct *work)
 	case DP_STATE_EXIT:
 		cancel_delayed_work(&dp->hpd_work);
 		dp->configured = false;
-		if (typec_altmode_exit(dp->alt))
+		if (typec_altmode_exit(dp->alt)) {
+			dp->exit_for_reconnect = false;
 			dev_err(&dp->alt->dev, "Exit Mode Failed!\n");
+		}
 		break;
 	case DP_STATE_EXIT_PRIME:
-		if (typec_cable_altmode_exit(dp->plug_prime, TYPEC_PLUG_SOP_P))
+		if (typec_cable_altmode_exit(dp->plug_prime, TYPEC_PLUG_SOP_P)) {
+			dp->exit_for_reconnect = false;
 			dev_err(&dp->plug_prime->dev, "Exit Mode Failed!\n");
+		}
 		break;
 	default:
 		break;
@@ -404,6 +411,12 @@ static void dp_altmode_attention(struct typec_altmode *alt, const u32 vdo)
 	mutex_unlock(&dp->lock);
 }
 
+static void dp_altmode_exit_done(struct dp_altmode *dp)
+{
+	if (dp->exit_for_reconnect)
+		mod_delayed_work(system_wq, &dp->reenter_work, msecs_to_jiffies(1000));
+}
+
 static int dp_altmode_vdm(struct typec_altmode *alt,
 			  const u32 hdr, const u32 *vdo, int count)
 {
@@ -439,8 +452,10 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 				dp->hpd = false;
 				sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 			}
-			if (dp->plug_prime)
+			if (dp->plug_prime && dp->plug_prime->active)
 				dp->state = DP_STATE_EXIT_PRIME;
+			else
+				dp_altmode_exit_done(dp);
 			break;
 		case DP_CMD_STATUS_UPDATE:
 			if (count < 2) {
@@ -468,6 +483,9 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 		break;
 	case CMDT_RSP_NAK:
 		switch (cmd) {
+		case CMD_EXIT_MODE:
+			dp->exit_for_reconnect = false;
+			break;
 		case DP_CMD_STATUS_UPDATE:
 			/* A rejected optional HPD check must not tear down DP mode. */
 			if (!dp->configured)
@@ -519,6 +537,7 @@ static int dp_cable_altmode_vdm(struct typec_altmode *alt, enum typec_plug_index
 			dp->data_prime.status = 0;
 			dp->data_prime.conf = 0;
 			typec_altmode_update_active(dp->plug_prime, false);
+			dp_altmode_exit_done(dp);
 			break;
 		case DP_CMD_CONFIGURE:
 			dp->state = DP_STATE_CONFIGURE;
@@ -529,6 +548,9 @@ static int dp_cable_altmode_vdm(struct typec_altmode *alt, enum typec_plug_index
 		break;
 	case CMDT_RSP_NAK:
 		switch (cmd) {
+		case CMD_EXIT_MODE:
+			dp->exit_for_reconnect = false;
+			break;
 		case DP_CMD_CONFIGURE:
 			dp->data_prime.conf = 0;
 			/* Attempt to configure on SOP, drop plug */
@@ -552,30 +574,41 @@ err_unlock:
 	return ret;
 }
 
+static int dp_altmode_enter(struct dp_altmode *dp)
+{
+	int ret;
+
+	if (dp->plug_prime) {
+		ret = typec_cable_altmode_enter(dp->alt, TYPEC_PLUG_SOP_P, NULL);
+		if (ret >= 0)
+			return ret;
+		typec_altmode_put_plug(dp->plug_prime);
+		dp->plug_prime = NULL;
+	}
+	return typec_altmode_enter(dp->alt, NULL);
+}
+
 static int dp_altmode_activate(struct typec_altmode *alt, int activate)
 {
 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
 	int ret;
 
+	mutex_lock(&dp->lock);
+	if (dp->exit_for_reconnect) {
+		dp->exit_for_reconnect = false;
+		if (dp->state == DP_STATE_EXIT)
+			dp->state = DP_STATE_IDLE;
+	}
+	cancel_delayed_work(&dp->reenter_work);
 	if (activate) {
-		if (dp->plug_prime) {
-			ret = typec_cable_altmode_enter(alt, TYPEC_PLUG_SOP_P, NULL);
-			if (ret < 0) {
-				typec_altmode_put_plug(dp->plug_prime);
-				dp->plug_prime = NULL;
-			} else {
-				return ret;
-			}
-		}
-		return typec_altmode_enter(alt, NULL);
+		ret = dp_altmode_enter(dp);
 	} else {
-		mutex_lock(&dp->lock);
 		cancel_delayed_work(&dp->hpd_work);
 		dp->configured = false;
 		ret = typec_altmode_exit(alt);
-		mutex_unlock(&dp->lock);
-		return ret;
 	}
+	mutex_unlock(&dp->lock);
+	return ret;
 }
 
 static const struct typec_altmode_ops dp_altmode_ops = {
@@ -583,6 +616,21 @@ static const struct typec_altmode_ops dp_altmode_ops = {
 	.vdm = dp_altmode_vdm,
 	.activate = dp_altmode_activate,
 };
+
+static void dp_altmode_reenter_work(struct work_struct *work)
+{
+	struct dp_altmode *dp = container_of(to_delayed_work(work), struct dp_altmode,
+					     reenter_work);
+
+	mutex_lock(&dp->lock);
+	if (dp->exit_for_reconnect) {
+		dp->exit_for_reconnect = false;
+		if (dp->state == DP_STATE_IDLE && !dp->alt->active &&
+		    (!dp->plug_prime || !dp->plug_prime->active) && dp_altmode_enter(dp))
+			dev_warn(&dp->alt->dev, "failed to re-enter DP mode\n");
+	}
+	mutex_unlock(&dp->lock);
+}
 
 static const struct typec_cable_ops dp_cable_ops = {
 	.vdm = dp_cable_altmode_vdm,
@@ -840,6 +888,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
 
 	INIT_WORK(&dp->work, dp_altmode_work);
 	INIT_DELAYED_WORK(&dp->hpd_work, dp_altmode_hpd_work);
+	INIT_DELAYED_WORK(&dp->reenter_work, dp_altmode_reenter_work);
 	mutex_init(&dp->lock);
 	dp->port = port;
 	dp->alt = alt;
@@ -877,6 +926,8 @@ void dp_altmode_remove(struct typec_altmode *alt)
 {
 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
 
+	/* Stop either half of a reconnect from re-queueing the other at removal. */
+	disable_delayed_work_sync(&dp->reenter_work);
 	cancel_delayed_work_sync(&dp->hpd_work);
 	cancel_work_sync(&dp->work);
 	typec_altmode_put_plug(dp->plug_prime);
@@ -906,6 +957,57 @@ static struct typec_altmode_driver dp_altmode_driver = {
 	},
 };
 module_typec_altmode_driver(dp_altmode_driver);
+
+static int dp_altmode_matches_port(struct device *dev, const void *port)
+{
+	return dev_fwnode(dev->parent->parent) == port;
+}
+
+/**
+ * typec_displayport_request_reconnect - renegotiate an active partner's DP mode
+ * @port: firmware node of the USB-C connector serving the failing DP link
+ *
+ * Schedule one mode exit and re-entry per partner without changing its PD contract.
+ */
+int typec_displayport_request_reconnect(struct fwnode_handle *port)
+{
+	struct device *dev;
+	struct dp_altmode *dp;
+	int ret = -EBUSY;
+
+	if (!port)
+		return -EINVAL;
+	dev = driver_find_device(&dp_altmode_driver.driver, NULL, port, dp_altmode_matches_port);
+	if (!dev)
+		return -ENODEV;
+	/* The requester can hold its modeset lock while our mux is notifying it. */
+	if (!device_trylock(dev))
+		goto put;
+	if (dev->driver != &dp_altmode_driver.driver) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	dp = typec_altmode_get_drvdata(to_typec_altmode(dev));
+	if (!mutex_trylock(&dp->lock))
+		goto unlock;
+	if (dp->reconnect_attempted) {
+		ret = -EALREADY;
+	} else if (system_state == SYSTEM_RUNNING && dp->state == DP_STATE_IDLE &&
+		   dp->configured && dp->alt->active && dp->hpd) {
+		dp->reconnect_attempted = true;
+		dp->exit_for_reconnect = true;
+		dp->state = DP_STATE_EXIT;
+		schedule_work(&dp->work);
+		ret = 0;
+	}
+	mutex_unlock(&dp->lock);
+unlock:
+	device_unlock(dev);
+put:
+	put_device(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(typec_displayport_request_reconnect);
 
 MODULE_AUTHOR("Heikki Krogerus <heikki.krogerus@linux.intel.com>");
 MODULE_LICENSE("GPL v2");

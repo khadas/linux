@@ -175,6 +175,17 @@ struct tcpc_dev {
 struct tcpm_port;
 
 struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc);
+/* Confirmed fixed-PDO sink contract inherited from firmware at first probe. */
+struct tcpm_boot_sink {
+	enum typec_cc_polarity polarity;
+	enum typec_data_role data_role;
+	unsigned int pd_rev;
+	unsigned int mv;
+	unsigned int ma;
+};
+
+struct tcpm_port *tcpm_register_port_with_contract(struct device *dev, struct tcpc_dev *tcpc,
+						  const struct tcpm_boot_sink *boot);
 void tcpm_unregister_port(struct tcpm_port *port);
 
 void tcpm_vbus_change(struct tcpm_port *port);

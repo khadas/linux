@@ -63,6 +63,7 @@ ANDROID_KABI_DECLONLY(trace_eval_map);
 	S(SNK_DISCOVERY_DEBOUNCE_DONE),		\
 	S(SNK_WAIT_CAPABILITIES),		\
 	S(SNK_WAIT_CAPABILITIES_TIMEOUT),	\
+	S(SNK_GET_BOOT_SOURCE_CAP),		\
 	S(SNK_NEGOTIATE_CAPABILITIES),		\
 	S(SNK_NEGOTIATE_PPS_CAPABILITIES),	\
 	S(SNK_TRANSITION_SINK),			\
@@ -3292,7 +3293,8 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 						   PD_MSG_CTRL_REJECT :
 						   PD_MSG_CTRL_NOT_SUPP,
 						   NONE_AMS);
-		} else if (port->state == SNK_WAIT_CAPABILITIES ||
+		} else if (port->state == SNK_GET_BOOT_SOURCE_CAP ||
+			   port->state == SNK_WAIT_CAPABILITIES ||
 			   port->state == SNK_WAIT_CAPABILITIES_TIMEOUT) {
 		/*
 		 * This message may be received even if VBUS is not
@@ -5316,6 +5318,20 @@ static void run_state_machine(struct tcpm_port *port)
 			tcpm_set_state(port, upcoming_state, port->timings.sink_wait_cap_time);
 		}
 		break;
+	case SNK_GET_BOOT_SOURCE_CAP:
+		if (port->negotiated_rev >= PD_REV30 && !tcpm_sink_tx_ok(port)) {
+			tcpm_set_state(port, SNK_SOFT_RESET, 0);
+			break;
+		}
+		/* A peer may discard our first message as a duplicate after handoff. */
+		ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+		if (ret == -EAGAIN && port->prev_state != SNK_GET_BOOT_SOURCE_CAP) {
+			/* Let queued RX work run before retrying a discarded TX. */
+			tcpm_set_state_cond(port, SNK_GET_BOOT_SOURCE_CAP, PD_T_SINK_TX);
+			break;
+		}
+		tcpm_set_state_cond(port, SNK_SOFT_RESET, ret ? 0 : PD_T_SENDER_RESPONSE);
+		break;
 	case SNK_WAIT_CAPABILITIES_TIMEOUT:
 		/*
 		 * There are some USB PD sources in the field, which do not
@@ -5332,11 +5348,10 @@ static void run_state_machine(struct tcpm_port *port)
 		 * and handled by all USB PD source and dual role devices
 		 * according to the specification.
 		 */
-		if (tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP))
-			tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT, 0);
-		else
-			tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
-				       port->timings.sink_wait_cap_time);
+		ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+		/* An immediate transition to this same state leaves no work pending. */
+		tcpm_set_state_cond(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
+				    ret ? PD_T_NO_RESPONSE : port->timings.sink_wait_cap_time);
 		break;
 	case SNK_NEGOTIATE_CAPABILITIES:
 		port->pd_capable = true;
@@ -5636,10 +5651,10 @@ static void run_state_machine(struct tcpm_port *port)
 			usb_power_delivery_unregister_capabilities(port->partner_source_caps);
 			port->partner_source_caps = NULL;
 			if (tcpm_pd_send_control(port, PD_CTRL_SOFT_RESET, TCPC_TX_SOP))
-				tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT, 0);
+				tcpm_set_state_cond(port, SNK_WAIT_CAPABILITIES_TIMEOUT, 0);
 			else
-				tcpm_set_state(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
-					       PD_T_SENDER_RESPONSE);
+				tcpm_set_state_cond(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
+						    PD_T_SENDER_RESPONSE);
 		}
 		break;
 
@@ -7068,12 +7083,63 @@ swap_unlock:
 	return ret;
 }
 
-static void tcpm_init(struct tcpm_port *port)
+static bool tcpm_take_over_sink(struct tcpm_port *port, const struct tcpm_boot_sink *boot)
+{
+	enum typec_cc_status cc1, cc2;
+	unsigned int i;
+
+	if (!boot || !port->pd_supported || port->port_type == TYPEC_PORT_SRC ||
+	    port->tcpc->get_vbus(port->tcpc) <= 0 ||
+	    port->tcpc->get_cc(port->tcpc, &cc1, &cc2))
+		return false;
+	if (boot->polarity == TYPEC_POLARITY_CC1 ?
+	    !tcpm_cc_is_sink(cc1) || cc2 != TYPEC_CC_OPEN :
+	    !tcpm_cc_is_sink(cc2) || cc1 != TYPEC_CC_OPEN)
+		return false;
+
+	for (i = 0; i < port->nr_snk_pdo; i++) {
+		u32 pdo = port->snk_pdo[i];
+
+		if (pdo_type(pdo) == PDO_TYPE_FIXED && pdo_fixed_voltage(pdo) == boot->mv &&
+		    boot->ma <= pdo_max_current(pdo))
+			break;
+	}
+	if (i == port->nr_snk_pdo)
+		return false;
+
+	port->cc1 = cc1;
+	port->cc2 = cc2;
+	if (tcpm_set_polarity(port, boot->polarity) ||
+	    tcpm_set_roles(port, true, TYPEC_STATE_USB, TYPEC_SINK, boot->data_role) ||
+	    port->tcpc->set_pd_rx(port->tcpc, true) || tcpm_set_charge(port, true))
+		return false;
+
+	port->cc_req = TYPEC_CC_RD;
+	port->attached = true;
+	port->vbus_present = true;
+	port->vbus_vsafe0v = false;
+	port->send_discover = true;
+	port->negotiated_rev = boot->pd_rev;
+	port->negotiated_rev_prime = boot->pd_rev;
+	port->rx_msgid = -1;
+	port->rx_msgid_prime = -1;
+	tcpm_set_current_limit(port, boot->ma, boot->mv);
+	tcpm_log_force(port, "Taking over firmware sink contract: %u mV, %u mA, CC%d",
+		       boot->mv, boot->ma, boot->polarity + 1);
+	if (boot->pd_rev < PD_REV30 || tcpm_sink_tx_ok(port))
+		tcpm_set_state(port, SNK_GET_BOOT_SOURCE_CAP, 0);
+	else
+		tcpm_set_state(port, SNK_SOFT_RESET, 0);
+	return true;
+}
+
+static void tcpm_init(struct tcpm_port *port, const struct tcpm_boot_sink *boot)
 {
 	enum typec_cc_status cc1, cc2;
 	int vbus;
 
-	port->tcpc->init(port->tcpc);
+	if (!port->tcpc->init(port->tcpc) && tcpm_take_over_sink(port, boot))
+		return;
 
 	tcpm_reset_port(port);
 
@@ -7265,7 +7331,7 @@ void tcpm_tcpc_reset(struct tcpm_port *port)
 {
 	mutex_lock(&port->lock);
 	/* XXX: Maintain PD connection if possible? */
-	tcpm_init(port);
+	tcpm_init(port, NULL);
 	mutex_unlock(&port->lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_tcpc_reset);
@@ -8019,7 +8085,8 @@ static enum hrtimer_restart send_discover_timer_handler(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
-struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+struct tcpm_port *tcpm_register_port_with_contract(struct device *dev, struct tcpc_dev *tcpc,
+						  const struct tcpm_boot_sink *boot)
 {
 	struct tcpm_port *port;
 	int err;
@@ -8127,7 +8194,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	port->registered = true;
 
 	mutex_lock(&port->lock);
-	tcpm_init(port);
+	tcpm_init(port, boot);
 	mutex_unlock(&port->lock);
 
 	tcpm_log(port, "%s: registered", dev_name(dev));
@@ -8141,6 +8208,12 @@ out_destroy_wq:
 	tcpm_debugfs_exit(port);
 	kthread_destroy_worker(port->wq);
 	return ERR_PTR(err);
+}
+EXPORT_SYMBOL_GPL(tcpm_register_port_with_contract);
+
+struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+{
+	return tcpm_register_port_with_contract(dev, tcpc, NULL);
 }
 EXPORT_SYMBOL_GPL(tcpm_register_port);
 

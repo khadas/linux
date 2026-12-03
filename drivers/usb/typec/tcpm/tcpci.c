@@ -38,6 +38,7 @@ struct tcpci {
 	unsigned int alert_mask;
 
 	bool controls_vbus;
+	bool boot_sink;
 
 	struct tcpc_dev tcpc;
 	struct tcpci_data *data;
@@ -670,8 +671,10 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 			return ret;
 	}
 
-	/* Clear all events */
-	ret = tcpci_write16(tcpci, TCPC_ALERT, 0xffff);
+	/* Preserve pending RX, detach and reset indications during firmware takeover. */
+	ret = tcpci_write16(tcpci, TCPC_ALERT, tcpci->boot_sink ?
+			    TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_DISCARDED |
+			    TCPC_ALERT_TX_FAILED : 0xffff);
 	if (ret < 0)
 		return ret;
 
@@ -705,6 +708,11 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 
 	tcpci->alert_mask = reg;
 
+	if (tcpci->boot_sink) {
+		/* Firmware polled the raw alerts with the interrupt output masked. */
+		tcpci->boot_sink = false;
+		return tcpci_write16(tcpci, TCPC_ALERT_MASK, reg);
+	}
 	return 0;
 }
 
@@ -828,7 +836,8 @@ static int tcpci_parse_config(struct tcpci *tcpci)
 	return 0;
 }
 
-struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
+struct tcpci *tcpci_register_port_with_contract(struct device *dev, struct tcpci_data *data,
+						const struct tcpm_boot_sink *boot)
 {
 	struct tcpci *tcpci;
 	int err;
@@ -839,6 +848,7 @@ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
 
 	tcpci->dev = dev;
 	tcpci->data = data;
+	tcpci->boot_sink = !!boot;
 	tcpci->regmap = data->regmap;
 
 	tcpci->tcpc.init = tcpci_init;
@@ -882,13 +892,19 @@ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
 	if (err < 0)
 		return ERR_PTR(err);
 
-	tcpci->port = tcpm_register_port(tcpci->dev, &tcpci->tcpc);
+	tcpci->port = tcpm_register_port_with_contract(tcpci->dev, &tcpci->tcpc, boot);
 	if (IS_ERR(tcpci->port)) {
 		fwnode_handle_put(tcpci->tcpc.fwnode);
 		return ERR_CAST(tcpci->port);
 	}
 
 	return tcpci;
+}
+EXPORT_SYMBOL_GPL(tcpci_register_port_with_contract);
+
+struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
+{
+	return tcpci_register_port_with_contract(dev, data, NULL);
 }
 EXPORT_SYMBOL_GPL(tcpci_register_port);
 

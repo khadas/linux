@@ -230,6 +230,8 @@ struct tcpci_data {
 };
 
 struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data);
+struct tcpci *tcpci_register_port_with_contract(struct device *dev, struct tcpci_data *data,
+						const struct tcpm_boot_sink *boot);
 void tcpci_unregister_port(struct tcpci *tcpci);
 irqreturn_t tcpci_irq(struct tcpci *tcpci);
 
