@@ -716,14 +716,48 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 	return 0;
 }
 
+static int tcpci_read_rx(struct tcpci *tcpci)
+{
+	struct pd_message msg = {};
+	unsigned int count;
+	u16 header;
+	int ret;
+
+	ret = regmap_read(tcpci->regmap, TCPC_RX_BYTE_CNT, &count);
+	if (ret)
+		return ret;
+	ret = tcpci_read16(tcpci, TCPC_RX_HDR, &header);
+	if (ret)
+		return ret;
+
+	/* Count includes the frame type, two-byte header and four bytes per data object. */
+	if (count != 3 + pd_header_cnt(header) * sizeof(msg.payload[0])) {
+		dev_warn_ratelimited(tcpci->dev, "discarding PD RX: count=%u header=%#x\n",
+				     count, header);
+		return tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
+	}
+	msg.header = cpu_to_le16(header);
+	if (count > 3) {
+		ret = regmap_raw_read(tcpci->regmap, TCPC_RX_DATA, msg.payload, count - 3);
+		if (ret)
+			return ret;
+	}
+	ret = tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
+	if (!ret)
+		tcpm_pd_receive(tcpci->port, &msg, TCPC_TX_SOP);
+	return ret;
+}
+
 irqreturn_t tcpci_irq(struct tcpci *tcpci)
 {
 	u16 status;
+	int rx_ret;
 	int ret;
 	int irq_ret;
 	unsigned int raw;
 
-	tcpci_read16(tcpci, TCPC_ALERT, &status);
+	if (tcpci_read16(tcpci, TCPC_ALERT, &status))
+		return IRQ_NONE;
 	irq_ret = status & tcpci->alert_mask;
 
 process_status:
@@ -739,49 +773,20 @@ process_status:
 		tcpm_cc_change(tcpci->port);
 
 	if (status & TCPC_ALERT_POWER_STATUS) {
-		regmap_read(tcpci->regmap, TCPC_POWER_STATUS_MASK, &raw);
+		ret = regmap_read(tcpci->regmap, TCPC_POWER_STATUS_MASK, &raw);
 		/*
 		 * If power status mask has been reset, then the TCPC
 		 * has reset.
 		 */
-		if (raw == 0xff)
+		if (!ret && raw == 0xff)
 			tcpm_tcpc_reset(tcpci->port);
-		else
+		else if (!ret)
 			tcpm_vbus_change(tcpci->port);
 	}
 
-	if (status & TCPC_ALERT_RX_STATUS) {
-		struct pd_message msg;
-		unsigned int cnt, payload_cnt;
-		u16 header;
-
-		regmap_read(tcpci->regmap, TCPC_RX_BYTE_CNT, &cnt);
-		/*
-		 * 'cnt' corresponds to READABLE_BYTE_COUNT in section 4.4.14
-		 * of the TCPCI spec [Rev 2.0 Ver 1.0 October 2017] and is
-		 * defined in table 4-36 as one greater than the number of
-		 * bytes received. And that number includes the header. So:
-		 */
-		if (cnt > 3)
-			payload_cnt = cnt - (1 + sizeof(msg.header));
-		else
-			payload_cnt = 0;
-
-		tcpci_read16(tcpci, TCPC_RX_HDR, &header);
-		msg.header = cpu_to_le16(header);
-
-		if (WARN_ON(payload_cnt > sizeof(msg.payload)))
-			payload_cnt = sizeof(msg.payload);
-
-		if (payload_cnt > 0)
-			regmap_raw_read(tcpci->regmap, TCPC_RX_DATA,
-					&msg.payload, payload_cnt);
-
-		/* Read complete, clear RX status alert bit */
-		tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
-
-		tcpm_pd_receive(tcpci->port, &msg, TCPC_TX_SOP);
-	}
+	rx_ret = 0;
+	if (status & TCPC_ALERT_RX_STATUS)
+		rx_ret = tcpci_read_rx(tcpci);
 
 	if (tcpci->data->vbus_vsafe0v && (status & TCPC_ALERT_EXTENDED_STATUS)) {
 		ret = regmap_read(tcpci->regmap, TCPC_EXTENDED_STATUS, &raw);
@@ -799,7 +804,13 @@ process_status:
 	else if (status & TCPC_ALERT_TX_FAILED)
 		tcpm_pd_transmit_complete(tcpci->port, TCPC_TX_FAILED);
 
-	tcpci_read16(tcpci, TCPC_ALERT, &status);
+	/* Leave an unread frame pending for the level-triggered IRQ to retry. */
+	if (rx_ret) {
+		dev_err_ratelimited(tcpci->dev, "PD RX I2C error: %d\n", rx_ret);
+		return IRQ_HANDLED;
+	}
+	if (tcpci_read16(tcpci, TCPC_ALERT, &status))
+		return IRQ_RETVAL(irq_ret);
 
 	if (status & tcpci->alert_mask)
 		goto process_status;
