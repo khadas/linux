@@ -428,8 +428,8 @@ struct tcpm_port {
 	bool vbus_vsafe0v;
 
 	bool vbus_never_low;
-	/* The source may retain a contract across controller initialization. */
-	bool potential_boot_contract;
+	/* Check the next Source_Capabilities for a retained data role. */
+	bool try_snk_data_role_recovery;
 	bool vbus_source;
 	bool vbus_charge;
 
@@ -3849,17 +3849,15 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		}
 
 		/*
-		 * A source can retain its UFP role across our reboot while we
-		 * initialize as a sink/UFP. Restore DFP from the first source
-		 * capabilities without dropping the board's input supply.
-		 * Never infer roles after a detach, hard reset or PD negotiation.
+		 * A source can retain its UFP role while we reinitialize as a
+		 * sink/UFP. Restore DFP from its initial Source_Capabilities.
 		 */
-		if (port->potential_boot_contract && rx_sop_type == TCPC_TX_SOP &&
+		if (port->try_snk_data_role_recovery && rx_sop_type == TCPC_TX_SOP &&
 		    cnt && type == PD_DATA_SOURCE_CAP &&
 		    !(le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR) &&
 		    (port->state == SNK_WAIT_CAPABILITIES ||
 		     port->state == SNK_WAIT_CAPABILITIES_TIMEOUT)) {
-			port->potential_boot_contract = false;
+			port->try_snk_data_role_recovery = false;
 			if (!port->pd_capable && !port->explicit_contract &&
 			    port->pwr_role == TYPEC_SINK &&
 			    port->data_role == TYPEC_DEVICE &&
@@ -3867,7 +3865,7 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 			    !(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) &&
 			    !tcpm_set_roles(port, true, TYPEC_STATE_USB,
 					    TYPEC_SINK, TYPEC_HOST))
-				tcpm_log(port, "Restored sink data role to host after boot");
+				tcpm_log(port, "Restored sink data role to host");
 		}
 
 		/* If both ends have the same data role, enter error recovery. */
@@ -4636,6 +4634,7 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	tcpm_typec_disconnect(port);
 	port->attached = false;
 	port->pd_capable = false;
+	port->try_snk_data_role_recovery = false;
 	port->pps_data.supported = false;
 	tcpm_set_partner_usb_comm_capable(port, false);
 
@@ -5349,6 +5348,11 @@ static void run_state_machine(struct tcpm_port *port)
 		 * according to the specification.
 		 */
 		ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+		if (!ret && port->state == SNK_WAIT_CAPABILITIES_TIMEOUT &&
+		    port->vbus_present && tcpm_port_is_sink(port) &&
+		    port->typec_caps.data == TYPEC_PORT_DRD && !port->self_powered &&
+		    !port->pd_capable && !port->explicit_contract && !port->hard_reset_count)
+			port->try_snk_data_role_recovery = true;
 		/* An immediate transition to this same state leaves no work pending. */
 		tcpm_set_state_cond(port, SNK_WAIT_CAPABILITIES_TIMEOUT,
 				    ret ? PD_T_NO_RESPONSE : port->timings.sink_wait_cap_time);
@@ -5505,7 +5509,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
-		port->potential_boot_contract = false;
+		port->try_snk_data_role_recovery = false;
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -6037,7 +6041,7 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
 	port->cc2 = cc2;
 
 	if (tcpm_port_is_disconnected(port))
-		port->potential_boot_contract = false;
+		port->try_snk_data_role_recovery = false;
 
 	tcpm_log_force(port,
 		       "CC1: %u -> %u, CC2: %u -> %u [state %s, polarity %d, %s]",
@@ -6332,7 +6336,7 @@ static void _tcpm_pd_vbus_off(struct tcpm_port *port)
 	tcpm_log_force(port, "VBUS off");
 	port->vbus_present = false;
 	port->vbus_never_low = false;
-	port->potential_boot_contract = false;
+	port->try_snk_data_role_recovery = false;
 	switch (port->state) {
 	case SNK_HARD_RESET_SINK_OFF:
 		tcpm_set_state(port, SNK_HARD_RESET_WAIT_VBUS, 0);
@@ -7150,7 +7154,6 @@ static void tcpm_init(struct tcpm_port *port, const struct tcpm_boot_sink *boot)
 	 */
 	vbus = port->tcpc->get_vbus(port->tcpc);
 	port->vbus_present = vbus;
-	port->potential_boot_contract = false;
 	if (port->vbus_present)
 		port->vbus_never_low = true;
 
@@ -7177,8 +7180,9 @@ static void tcpm_init(struct tcpm_port *port, const struct tcpm_boot_sink *boot)
 	if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0) {
 		_tcpm_cc_change(port, cc1, cc2);
 		/* Only consider a retained sink connection after successful reads. */
-		port->potential_boot_contract = vbus > 0 && tcpm_port_is_sink(port) &&
-			!port->self_powered && port->typec_caps.data == TYPEC_PORT_DRD;
+		port->try_snk_data_role_recovery = vbus > 0 && tcpm_port_is_sink(port) &&
+						   !port->self_powered &&
+						   port->typec_caps.data == TYPEC_PORT_DRD;
 	}
 
 	/*
