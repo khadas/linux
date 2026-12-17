@@ -962,8 +962,16 @@ static void khadas_fan_shutdown(struct i2c_client *client)
 #ifdef CONFIG_PM_SLEEP
 static int khadas_fan_suspend(struct device *dev)
 {
+	int level = g_mcu_data->fan_data.level;
+
 	cancel_delayed_work(&g_mcu_data->fan_data.work);
+	/*
+	 * Turn off the fan in hardware only. mcu_fan_level_set() updates
+	 * fan_data->level as well, so save and restore the software state;
+	 * otherwise resume would restore level 0 and leave the fan stopped.
+	 */
 	mcu_fan_level_set(&g_mcu_data->fan_data, 0);
+	g_mcu_data->fan_data.level = level;
 
 	return 0;
 }
