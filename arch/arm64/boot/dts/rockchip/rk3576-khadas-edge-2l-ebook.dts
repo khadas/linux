@@ -813,3 +813,15 @@
 &vdpp {
 	status = "okay";
 };
+
+/*
+ * RK3576 ATF (bl31) drives PWR_CTRL1/GPIO0_A3 high on system power off:
+ * the SLEEP_PIN_CONFIG value passed from rockchip-eink.dtsi's
+ * rockchip,sleep-pin-config enables PIN0 (GPIO0_A3) and PIN1 (GPIO0_A4),
+ * and bl31 gives PIN0 priority. Configure RK806 to power off via PWRCTRL1,
+ * otherwise the PMIC never sees its configured PWRCTRL2 trigger and the
+ * board stays powered (the MCU watchdog then resets it after ~50s).
+ */
+&rk806 {
+	shutown_by_pwrctrln = <1>;
+};
